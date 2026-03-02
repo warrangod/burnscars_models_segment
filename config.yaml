@@ -1,0 +1,89 @@
+# Configuration for Prithvi-EO-2.0-300M-BurnScars
+
+# Model settings
+model:
+  name: "ibm-nasa-geospatial/Prithvi-EO-2.0-300M-BurnScars"
+  pretrained: true
+  num_classes: 2  # Binary: 0=no burn, 1=burned
+  ignore_index: -1  # For clouds/no-data
+
+# Data settings
+data:
+  # Sentinel-2 bands mapping to Prithvi's 6 required bands
+  bands:
+    - "B02"  # Blue
+    - "B03"  # Green
+    - "B04"  # Red
+    - "B08"  # Narrow NIR
+    - "B11"  # SWIR
+    - "B12"  # SWIR 2
+
+  # Image specifications
+  chip_size: 512
+  overlap: 0  # Overlap between chips (pixels)
+  resolution: 10  # Target resolution in meters
+
+  # Normalization (HLS standard)
+  normalization:
+    mean: [0.033349706741586841, 0.05701185520536176, 0.05889748132001316,
+           0.2323245113436119, 0.1972854853760658, 0.11944914225186566]
+    std: [0.02269135568823774, 0.026807560223070237, 0.04004109844362779,
+          0.07791732423672691, 0.08708738838140137, 0.07241979477437814]
+
+  # Data paths
+  sentinel2_root: "/fs7/sentinel2/tiles"
+  processed_dir: "data/processed"
+  chips_dir: "data/chips"
+  labels_dir: "data/labels"
+  output_dir: "outputs"
+
+# Training settings
+training:
+  epochs: 50
+  batch_size: 4
+  learning_rate: 0.0001
+  weight_decay: 0.05
+  optimizer: "adamw"
+  scheduler: "cosine"
+
+  # Loss function
+  loss: "cross_entropy"  # or "focal_loss"
+  class_weights: [1.0, 10.0]  # Weight for [no-burn, burn] classes
+
+  # Augmentation
+  augmentation:
+    enabled: true
+    horizontal_flip: 0.5
+    vertical_flip: 0.5
+    rotate: 90  # degrees
+    brightness: 0.2
+    contrast: 0.2
+
+  # Validation
+  val_split: 0.2
+  val_frequency: 1  # epochs
+
+# Inference settings
+inference:
+  batch_size: 8
+  device: "cuda"  # or "cpu"
+  threshold: 0.5  # Probability threshold for burn class
+
+  # Post-processing
+  min_burn_area: 100  # minimum pixels for a burn scar
+  morphology:
+    enabled: true
+    operation: "opening"  # Remove small false positives
+    kernel_size: 3
+
+# Logging
+logging:
+  log_dir: "logs"
+  save_predictions: true
+  save_frequency: 5  # epochs
+
+# Hardware
+hardware:
+  num_workers: 4
+  pin_memory: true
+  gpu_ids: [0]

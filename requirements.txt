@@ -1,0 +1,42 @@
+# Core dependencies for Prithvi-EO-2.0-300M-BurnScars
+
+# TerraTorch - IBM's library for Prithvi models
+terratorch
+
+# Geospatial libraries
+rasterio>=1.3.0
+gdal
+geopandas
+shapely
+pyproj
+
+# Deep Learning
+torch>=2.0.0
+torchvision
+lightning>=2.0.0
+timm
+
+# Data processing
+numpy>=1.24.0
+pandas
+xarray
+h5py
+
+# Image processing
+opencv-python
+albumentations
+Pillow
+
+# Utilities
+tqdm
+pyyaml
+matplotlib
+seaborn
+
+# Hugging Face
+transformers
+huggingface_hub
+
+# Optional: for visualization
+folium
+plotly
