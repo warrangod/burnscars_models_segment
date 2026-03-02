@@ -182,21 +182,11 @@ dataset:
 		--seed 42 \
 		$(ARGS)
 
-# Dataset dry-run: discover and print scenes only (no extraction)
+# Dataset dry-run: discover scenes + check SAFE availability (no extraction)
 dataset-dry-run:
-	@echo "🔍 Dry-run: discovering scenes only..."
-	docker compose run --rm $(SERVICE) python -c "
-import sys; sys.path.insert(0, 'src')
-from dataset_preparation import discover_scenes
-from data_preprocessing import find_safe_directory
-from pathlib import Path
-scenes = discover_scenes(Path('data/raw/change-detection'))
-print(f'Total scenes: {len(scenes)}')
-for s in scenes:
-    safe = find_safe_directory(s.tile_id, s.post_date) if s.tile_id and s.post_date else None
-    status = '✅' if safe else ('⚠️ Pattern C' if not s.tile_id else '❌ no SAFE')
-    print(f'  {status} [{s.category:8s}] {s.scene_id[:50]:50s}  tile={s.tile_id or "NONE":8s}  date={s.post_date}')
-"
+	@echo "🔍 Dry-run: discovering scenes + checking SAFE availability..."
+	docker compose run --rm $(SERVICE) python src/dry_run.py
+
 
 # Full pipeline: preprocess → tile → infer
 pipeline:
