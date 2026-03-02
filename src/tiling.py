@@ -39,6 +39,7 @@ class ChipPair:
     label_path: Path
     burn_pixel_count: int
     valid_pixel_ratio: float
+    tile_id: str = ""
 
 
 @dataclass
@@ -334,6 +335,7 @@ def tile_scene_pair(
     overlap: int = 0,
     min_valid_ratio: float = 0.50,
     min_burn_pixels: int = 10,
+    tile_id: str = "",
 ) -> List[ChipPair]:
     """
     Tile one (image, label) pair into matched 512×512 chips.
@@ -379,6 +381,7 @@ def tile_scene_pair(
                 label_path=lbl_path,
                 burn_pixel_count=burn,
                 valid_pixel_ratio=valid_ratio,
+                tile_id=tile_id,
             )
         )
 

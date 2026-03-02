@@ -28,10 +28,11 @@ from __future__ import annotations
 
 import glob
 import logging
+import re
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import List, Optional, Tuple, Iterator
 
 import geopandas as gpd
 import numpy as np
@@ -81,8 +82,8 @@ class SceneInfo:
     pre_tci: Path
     post_tci: Path
     label_path: Path
-    tile_id: Optional[str]
     post_date: Optional[date]
+    aoi_bounds: Optional[Tuple[float, float, float, float]] = None
     is_aoi_crop: bool = False  # True for GWLBDB2B crops (clip needed)
 
 
@@ -99,7 +100,7 @@ class ExtractionResult:
 # SAFE directory helpers
 # ─────────────────────────────────────────────────
 
-def _iter_safe_dirs(roots: list[str], zone: str, band1: str, band2: str):
+def _iter_safe_dirs_for_tile(roots: list[str], zone: str, band1: str, band2: str) -> Iterator[Path]:
     """Yield all .SAFE paths under roots/{zone}/{band1}/{band2}/."""
     for root in roots:
         tile_dir = Path(root) / zone / band1 / band2
@@ -121,25 +122,133 @@ def _parse_safe_date(safe_name: str) -> Optional[date]:
     return None
 
 
-def find_safe_directory(
+def calculate_aoi_and_date(scene_dir: Path, label_path: Path, post_tci: Path) -> Tuple[Optional[gpd.GeoDataFrame], Optional[date]]:
+    """
+    Extract acquisition date and calculate spatial AOI from label or TCI.
+    Returns (aoi_gdf, post_date)
+    """
+    post_date = None
+    
+    # Try getting date from filename pattern first
+    # Pattern A/E: T47PRS_20250125_TCI_10m...
+    name = post_tci.stem
+    m1 = re.search(r"_(\d{8})(?:T\d{6})?_TCI_10m", name)
+    if m1:
+        try:
+            post_date = datetime.strptime(m1.group(1), "%Y%m%d").date()
+        except ValueError:
+            pass
+            
+    # Pattern B: S2A_T47PRS_20250214...
+    if not post_date:
+        m2 = re.search(r"_(\d{8})T\d{6}_TCI_10m", name)
+        if m2:
+            try:
+                post_date = datetime.strptime(m2.group(1), "%Y%m%d").date()
+            except ValueError:
+                pass
+                
+    # Pattern D: scene dirname T47PRS_20250209_20250214_1  (GWLBDB2B R1/R2)
+    if not post_date and scene_dir:
+        m3 = re.match(r"^(?:T\d{2}[A-Z]{3})_(\d{8})_(\d{8})_\d+$", scene_dir.name)
+        if m3:
+            try:
+                post_date = datetime.strptime(m3.group(2), "%Y%m%d").date()
+            except ValueError:
+                pass
+
+    # Pattern C: scene dirname {PlaceName}_{YYYYMMDD}_{YYYYMMDD}  (GWLBDB2B R3)
+    #   e.g. Khonkaen_20260102_20260105 → post_date = 20260105
+    if not post_date and scene_dir:
+        m4 = re.search(r"_(\d{8})_(\d{8})$", scene_dir.name)
+        if m4:
+            try:
+                post_date = datetime.strptime(m4.group(2), "%Y%m%d").date()
+            except ValueError:
+                pass
+
+    # Fallback: extract last YYYYMMDD from TCI filename (e.g. khonkaen_20260105.tif)
+    if not post_date:
+        m5 = re.search(r"(\d{8})", name)
+        if m5:
+            try:
+                post_date = datetime.strptime(m5.group(1), "%Y%m%d").date()
+            except ValueError:
+                pass
+                
+    # Load AOI from label path
+    aoi_gdf = None
+    if label_path.exists():
+        layer = "polygons" if label_path.suffix.lower() == ".gpkg" else None
+        try:
+            if layer:
+                aoi_gdf = gpd.read_file(label_path, layer=layer)
+            else:
+                aoi_gdf = gpd.read_file(label_path)
+            # Ensure it has a CRS, if not default to WGS84 for safety (though usually not the case)
+            if aoi_gdf.crs is None:
+                aoi_gdf.set_crs(epsg=4326, inplace=True)
+        except Exception as e:
+            logger.error("Failed to read label path to calculate AOI: %s", e)
+    elif post_tci.exists():
+        # Fallback to TCI bounds
+        from shapely.geometry import box
+        try:
+            with rasterio.open(post_tci) as src:
+                bounds = src.bounds
+                crs = src.crs
+                aoi_gdf = gpd.GeoDataFrame({"geometry": [box(*bounds)]}, crs=crs)
+        except Exception as e:
+            logger.error("Failed to read TCI to calculate AOI bounds: %s", e)
+
+    # Normalise to WGS84 so that aoi_gdf.total_bounds is always in lon/lat
+    if aoi_gdf is not None and not aoi_gdf.empty:
+        try:
+            aoi_gdf = aoi_gdf.to_crs(epsg=4326)
+        except Exception as e:
+            logger.warning("Could not reproject AOI to EPSG:4326: %s", e)
+
+    return aoi_gdf, post_date
+    
+
+def get_tiles_from_aoi(aoi_gdf: gpd.GeoDataFrame, mgrs_grid_path: str = "/workspaces/fs1/tor_project/burnscars_models_sugarcane/data/boundaries/sentinel_2_index_shapefile.parquet") -> List[str]:
+    """
+    Intersect AOI with MGRS grid to get overlapping tile IDs.
+    Similar to get_tiles_in_aoi from aoi_utils.
+    """
+    if aoi_gdf is None or aoi_gdf.empty:
+        return []
+        
+    try:
+        s2_grid = gpd.read_parquet(mgrs_grid_path)
+        aoi_proj = aoi_gdf.to_crs(s2_grid.crs)
+        joined = gpd.sjoin(s2_grid, aoi_proj, how='inner', predicate='intersects')
+        
+        tile_column = None
+        for col in ['Name', 'TILE_ID', 'name', 'tile_id', 'tile', 'Tile']:
+            if col in joined.columns:
+                tile_column = col
+                break
+                
+        if not tile_column:
+            logger.warning("Could not find tile ID column in MGRS grid.")
+            return []
+            
+        tiles = joined[tile_column].unique().tolist()
+        tiles = [f"T{tile}" if not tile.startswith('T') else tile for tile in tiles]
+        return sorted(tiles)
+    except Exception as e:
+        logger.error("Failed to get tiles from AOI: %s", e)
+        return []
+
+
+def fallback_retrieve_sentinel2_local(
     tile_id: str,
     target_date: date,
     date_tolerance_days: int = 1,
 ) -> Optional[Path]:
     """
-    Find the Sentinel-2 SAFE directory for a given tile and date.
-
-    Search order:
-      1. /fs2/sentinel2/tiles  (2025+ data)
-      2. /fs7/sentinel2/tiles  (pre-2025)
-
-    Args:
-        tile_id:  MGRS tile string, e.g. "T47PRS"
-        target_date: Target acquisition date
-        date_tolerance_days: ±day window for matching
-
-    Returns:
-        Path to .SAFE directory, or None if not found
+    Fallback directory lookup for matching SAFE archive using zone and tile identifiers.
     """
     if len(tile_id) < 5:
         logger.warning("Invalid tile_id: %s", tile_id)
@@ -155,7 +264,7 @@ def find_safe_directory(
     window_start = target_date - timedelta(days=date_tolerance_days)
     window_end = target_date + timedelta(days=date_tolerance_days)
 
-    for safe_path in _iter_safe_dirs(roots, zone, band1, band2):
+    for safe_path in _iter_safe_dirs_for_tile(roots, zone, band1, band2):
         acq_date = _parse_safe_date(safe_path.name)
         if acq_date is None:
             continue
@@ -269,33 +378,81 @@ class Sentinel2ToPrithviConverter:
         self,
         safe_path: Path,
         scene: "SceneInfo",
+        tile_id: str,
         label_path: Optional[Path] = None,
         overwrite: bool = False,
     ) -> Path:
         """
         Extract 6 bands from SAFE archive → float32 GeoTIFF clipped to label extent.
 
-        After stacking all 6 bands, the output is clipped to the bounding box
-        of `label_path` (the burn-scar vector file). This ensures we only keep
-        data inside the AOI where ground truth exists, regardless of category.
+        Uses a two-step caching strategy (doc §3.3):
+          1. Full-tile extraction → {tile_id}_{YYYYMMDD}_6bands.tif (shared cache)
+          2. Clip to label AOI   → {scene_id}_6bands_clip.tif (per-scene output)
 
-        Returns the output path (may be an existing cached file).
+        Returns the clipped output path (or full-tile path if no clipping needed).
         """
-        tile_id = scene.tile_id or "NOTILE"
-        date_str = scene.post_date.strftime("%Y%m%d") if scene.post_date else "00000000"
-        out_path = self.output_dir / f"{scene.scene_id}_6bands.tif"
+        date_str = (
+            scene.post_date.strftime("%Y%m%d") if scene.post_date else "00000000"
+        )
 
-        if out_path.exists() and not overwrite:
-            logger.info("Cache hit: %s", out_path)
-            return out_path
+        # Paths per doc §3.3
+        full_tile_path = self.output_dir / f"{tile_id}_{date_str}_6bands.tif"
+        clip_path = self.output_dir / f"{scene.scene_id}_6bands_clip.tif"
 
+        # ── Check clipped cache first ──
+        if clip_path.exists() and not overwrite:
+            logger.info("Cache hit (clip): %s", clip_path)
+            return clip_path
+
+        # ── Step 1: extract full tile (or reuse cache) ──
+        if full_tile_path.exists() and not overwrite:
+            logger.info("Full-tile cache hit: %s", full_tile_path)
+            with rasterio.open(full_tile_path) as src:
+                bands_data = [src.read(i + 1) for i in range(src.count)]
+                profile = src.profile.copy()
+        else:
+            bands_data, profile = self._extract_bands_from_safe(
+                safe_path, tile_id, scene.post_date,
+            )
+            # Write full-tile cache
+            self._write_6band_tif(full_tile_path, bands_data, profile)
+            logger.info(
+                "Wrote full-tile cache (%dx%d): %s",
+                profile["height"], profile["width"], full_tile_path,
+            )
+
+        # ── Step 2: clip to label AOI extent ──
+        if label_path is not None and Path(label_path).exists():
+            bands_data, profile = self._clip_to_label_extent(
+                bands_data, profile, label_path,
+            )
+        elif scene.is_aoi_crop and scene.post_tci.exists():
+            bands_data, profile = self._clip_to_tci(
+                bands_data, profile, scene.post_tci,
+            )
+
+        # Write clipped output
+        self._write_6band_tif(clip_path, bands_data, profile)
+        logger.info(
+            "Wrote 6-band clip (%dx%d): %s",
+            profile["height"], profile["width"], clip_path,
+        )
+        return clip_path
+
+    def _extract_bands_from_safe(
+        self,
+        safe_path: Path,
+        tile_id: str,
+        post_date: Optional[date],
+    ) -> Tuple[List[np.ndarray], dict]:
+        """Read 6 bands from a SAFE archive, apply baseline correction."""
         img_dir = _get_granule_img_dir(safe_path, tile_id)
         if img_dir is None:
-            raise FileNotFoundError(f"No GRANULE/IMG_DATA found in {safe_path}")
+            raise FileNotFoundError(f"No GRANULE/IMG_DATA in {safe_path}")
 
-        acq_date = scene.post_date or date.today()
+        acq_date = post_date or date.today()
 
-        # ── Read 10m bands ──
+        # ── Read 10 m bands ──
         bands_data: List[np.ndarray] = []
         profile = None
 
@@ -307,7 +464,9 @@ class Sentinel2ToPrithviConverter:
                 arr = src.read(1).astype(np.float32)
                 arr = apply_baseline_correction(arr, acq_date)
                 if self.target_shape is not None and arr.shape != self.target_shape:
-                    arr = self._resample_array(src, arr, self.target_shape, Resampling.bilinear)
+                    arr = self._resample_array(
+                        src, arr, self.target_shape, Resampling.bilinear,
+                    )
                 bands_data.append(arr)
                 if profile is None:
                     profile = src.profile.copy()
@@ -315,7 +474,7 @@ class Sentinel2ToPrithviConverter:
                         h, w = self.target_shape
                         profile.update(height=h, width=w)
 
-        # ── Read 20m bands, resample to 10m ──
+        # ── Read 20 m bands, resample to 10 m ──
         ref_shape = (profile["height"], profile["width"])
 
         for band in BANDS_20M:
@@ -324,38 +483,32 @@ class Sentinel2ToPrithviConverter:
                 raise FileNotFoundError(f"Band {band} not found in {img_dir}")
             with rasterio.open(band_file) as src:
                 arr = self._read_and_resample(
-                    src,
-                    target_shape=ref_shape,
-                    resampling=Resampling.bilinear,
+                    src, target_shape=ref_shape, resampling=Resampling.bilinear,
                 )
                 arr = apply_baseline_correction(arr, acq_date)
                 bands_data.append(arr)
 
-        # ── Clip to label AOI extent (all scene types) ──
-        if label_path is not None and Path(label_path).exists():
-            bands_data, profile = self._clip_to_label_extent(
-                bands_data, profile, label_path
-            )
-        elif scene.is_aoi_crop and scene.post_tci.exists():
-            # Fallback: clip to TCI extent for legacy AOI crops
-            bands_data, profile = self._clip_to_tci(bands_data, profile, scene.post_tci)
+        return bands_data, profile
 
-        # ── Write output ──
-        profile.update(
+    @staticmethod
+    def _write_6band_tif(
+        out_path: Path,
+        bands_data: List[np.ndarray],
+        profile: dict,
+    ) -> None:
+        """Write a 6-band float32 GeoTIFF with LZW compression."""
+        p = profile.copy()
+        p.update(
             driver="GTiff",
             count=6,
             dtype="float32",
             nodata=np.nan,
             compress="lzw",
-            predictor=3,       # floating-point predictor
+            predictor=3,
         )
-
-        stack = np.stack(bands_data, axis=0)     # (6, H, W)
-        with rasterio.open(out_path, "w", **profile) as dst:
+        stack = np.stack(bands_data, axis=0)  # (6, H, W)
+        with rasterio.open(out_path, "w", **p) as dst:
             dst.write(stack)
-
-        logger.info("Wrote 6-band file (%dx%d): %s", profile["height"], profile["width"], out_path)
-        return out_path
 
     # ── Cloud mask extraction ──────────────────────
 
@@ -363,6 +516,7 @@ class Sentinel2ToPrithviConverter:
         self,
         safe_path: Path,
         scene: "SceneInfo",
+        tile_id: str,
         ref_shape: Tuple[int, int],
         ref_transform: Affine,
         ref_crs,
@@ -383,7 +537,6 @@ class Sentinel2ToPrithviConverter:
         if out_path.exists() and not overwrite:
             return out_path
 
-        tile_id = scene.tile_id or "NOTILE"
         img_dir = _get_granule_img_dir(safe_path, tile_id)
         if img_dir is None:
             raise FileNotFoundError(f"No GRANULE/IMG_DATA found in {safe_path}")

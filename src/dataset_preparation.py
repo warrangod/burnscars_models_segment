@@ -28,8 +28,7 @@ import random
 import re
 import sys
 from collections import defaultdict
-from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -37,13 +36,14 @@ import geopandas as gpd
 import numpy as np
 import rasterio
 from rasterio.features import rasterize as rio_rasterize
-from rasterio.transform import from_bounds
-from shapely.geometry import mapping
+from shapely.geometry import box, mapping
 
 from data_preprocessing import (
     SceneInfo,
     Sentinel2ToPrithviConverter,
-    find_safe_directory,
+    calculate_aoi_and_date,
+    get_tiles_from_aoi,
+    fallback_retrieve_sentinel2_local,
 )
 from tiling import ChipPair, tile_scene_pair
 from utils import ensure_dir, setup_logging
@@ -62,15 +62,6 @@ CATEGORY_MAP = {
     "GWLBDB2B": "GWLBDB2B",
 }
 EXCLUDED_CATEGORIES = {"Negative"}
-
-# Regex patterns for post TCI filename OR scene dirname → (tile_id, post_date)
-# Pattern A: T47PRS_20250125_TCI_10m_post.tif  (GW2B full-tile)
-_PATTERN_A = re.compile(r"(T\d{2}[A-Z]{3})_(\d{8})_TCI_10m")
-# Pattern B: S2A_T47PRS_20250214T034131_TCI_10m.tif
-_PATTERN_B = re.compile(r"S2[AB]_T([A-Z0-9]{5})_(\d{8})T\d{6}_TCI_10m")
-# Pattern D: scene dirname T47PRS_20250209_20250214_1  (GWLBDB2B R1/R2 crops)
-#   → tile=T47PRS, post_date=20250214 (second date)
-_PATTERN_D = re.compile(r"^(T\d{2}[A-Z]{3})_(\d{8})_(\d{8})_\d+$")
 
 
 def discover_scenes(input_dir: Path) -> List[SceneInfo]:
@@ -127,8 +118,8 @@ def discover_scenes(input_dir: Path) -> List[SceneInfo]:
                 logger.warning("No label file in %s — skipping", scene_dir)
                 continue
 
-            # ── tile_id + date ──
-            tile_id, post_date = parse_tile_and_date(post_tci, scene_dir)
+            # ── AOI + date ──
+            aoi_gdf, post_date = calculate_aoi_and_date(scene_dir, label_path, post_tci)
             is_aoi = category == "GWLBDB2B"
 
             # Build a unique scene_id using the scene dirname (avoids collisions)
@@ -142,8 +133,8 @@ def discover_scenes(input_dir: Path) -> List[SceneInfo]:
                     pre_tci=pre_tci or Path(""),
                     post_tci=post_tci,
                     label_path=label_path,
-                    tile_id=tile_id,
                     post_date=post_date,
+                    aoi_bounds=aoi_gdf.total_bounds if aoi_gdf is not None else None,
                     is_aoi_crop=is_aoi,
                 )
             )
@@ -184,50 +175,6 @@ def _find_dir_case_insensitive(parent: Path, name: str) -> Optional[Path]:
         if child.is_dir() and child.name.lower() == name.lower():
             return child
     return None
-
-
-# ──────────────────────────────────────────────────────────────────────
-# 2. Tile/date parsing
-# ──────────────────────────────────────────────────────────────────────
-
-def parse_tile_and_date(
-    tci_path: Path,
-    scene_dir: Optional[Path] = None,
-) -> Tuple[Optional[str], Optional[date]]:
-    """
-    Extract (tile_id, post_date) from TCI filename, with fallback to scene dirname.
-
-    Pattern A: T47PRS_20250125_TCI_10m_post.tif
-    Pattern B: S2A_T47PRS_20250214T034131_TCI_10m.tif
-    Pattern D: TCI filename like T47PRS_20250125_1.tif
-               OR scene dirname like T47PRS_20250209_20250214_1
-               → tile=T47PRS, post_date=20250214 (second date in dirname)
-    Pattern C: place-name filename (khonkaen_20260105.tif)
-               → tile=None (requires spatial lookup, handled in pipeline)
-    """
-    name = tci_path.stem
-
-    # Pattern A
-    m = _PATTERN_A.search(name)
-    if m:
-        return m.group(1), datetime.strptime(m.group(2), "%Y%m%d").date()
-
-    # Pattern B
-    m = _PATTERN_B.search(name)
-    if m:
-        return f"T{m.group(1)}", datetime.strptime(m.group(2), "%Y%m%d").date()
-
-    # Pattern D: try scene dirname  (T47PRS_20250209_20250214_1)
-    if scene_dir is not None:
-        m = _PATTERN_D.match(scene_dir.name)
-        if m:
-            tile_id   = m.group(1)                                    # T47PRS
-            post_date = datetime.strptime(m.group(3), "%Y%m%d").date()  # second date
-            return tile_id, post_date
-
-    # Pattern C — no tile derivable from filename or dirname
-    logger.info("Pattern C scene '%s' — tile_id unknown, will need spatial lookup", tci_path.name)
-    return None, None
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -405,7 +352,7 @@ def save_manifests(
                     writer.writerow([
                         pair.scene_id,
                         scene.category,
-                        scene.tile_id or "",
+                        pair.tile_id,
                         scene.post_date.isoformat() if scene.post_date else "",
                         str(pair.image_path),
                         str(pair.label_path),
@@ -449,74 +396,92 @@ def run_pipeline(args: argparse.Namespace) -> None:
         logger.info("-" * 50)
         logger.info("Processing scene: %s  (category=%s)", scene.scene_id, scene.category)
 
-        # ── 2a. Find SAFE directory ──
-        if scene.tile_id is None or scene.post_date is None:
+        # ── 2a. Determine AOI, date and matching tiles ──
+        if scene.post_date is None or scene.aoi_bounds is None:
             logger.warning(
-                "Scene %s has no tile_id/date (Pattern C) — "
-                "spatial SAFE lookup not yet implemented, skipping.",
+                "Scene %s has no date or AOI bounds — skipping.",
                 scene.scene_id,
             )
             failed_scenes.append(scene.scene_id)
             continue
-
-        safe_path = find_safe_directory(scene.tile_id, scene.post_date)
-        if safe_path is None:
-            logger.warning("SAFE not found for %s — skipping", scene.scene_id)
+            
+        aoi_gdf_loop = gpd.GeoDataFrame(
+            {"geometry": [box(*scene.aoi_bounds)]}, crs="EPSG:4326",
+        )
+        
+        tiles = get_tiles_from_aoi(aoi_gdf_loop)
+        if not tiles:
+            logger.warning("No overlapping tiles found for scene %s AOI", scene.scene_id)
             failed_scenes.append(scene.scene_id)
             continue
+            
+        scene_chip_pairs = []
+        for tile_id in tiles:
+            logger.info("  -> Processing sub-tile %s for scene %s", tile_id, scene.scene_id)
+            
+            safe_path = fallback_retrieve_sentinel2_local(tile_id, scene.post_date)
+            if safe_path is None:
+                logger.warning("  SAFE not found for %s on tile %s — skipping", scene.scene_id, tile_id)
+                continue
 
-        try:
-            # ── 2b. Extract 6-band image  (clipped to label AOI extent) ──
-            image_path = converter.extract_6bands(
-                safe_path, scene,
-                label_path=scene.label_path,
-                overwrite=args.overwrite,
-            )
+            try:
+                # ── 2b. Extract 6-band image  (clipped to label AOI extent) ──
+                image_path = converter.extract_6bands(
+                    safe_path, scene,
+                    tile_id=tile_id,
+                    label_path=scene.label_path,
+                    overwrite=args.overwrite,
+                )
 
-            # ── 2c. Extract cloud mask  (same clip as 6-band) ──
-            with rasterio.open(image_path) as ref:
-                ref_shape = (ref.height, ref.width)
-                ref_transform = ref.transform
-                ref_crs = ref.crs
+                # ── 2c. Extract cloud mask  (same clip as 6-band) ──
+                with rasterio.open(image_path) as ref:
+                    ref_shape = (ref.height, ref.width)
+                    ref_transform = ref.transform
+                    ref_crs = ref.crs
 
-            cloud_mask_path = converter.extract_cloud_mask(
-                safe_path, scene,
-                ref_shape=ref_shape,
-                ref_transform=ref_transform,
-                ref_crs=ref_crs,
-                label_path=scene.label_path,
-                overwrite=args.overwrite,
-            )
+                cloud_mask_path = converter.extract_cloud_mask(
+                    safe_path, scene,
+                    tile_id=tile_id,
+                    ref_shape=ref_shape,
+                    ref_transform=ref_transform,
+                    ref_crs=ref_crs,
+                    label_path=scene.label_path,
+                    overwrite=args.overwrite,
+                )
 
-            # ── 2d. Rasterize label (int8 {-1,0,1}) ──
-            label_raw_path = labels_raw_dir / f"{scene.scene_id}_label.tif"
-            rasterize_label(
-                vector_path=scene.label_path,
-                reference_raster=image_path,
-                cloud_mask_path=cloud_mask_path,
-                output_path=label_raw_path,
-            )
+                # ── 2d. Rasterize label (int8 {-1,0,1}) ──
+                label_raw_path = labels_raw_dir / f"{scene.scene_id}_{tile_id}_label.tif"
+                rasterize_label(
+                    vector_path=scene.label_path,
+                    reference_raster=image_path,
+                    cloud_mask_path=cloud_mask_path,
+                    output_path=label_raw_path,
+                )
 
-            # ── 2e. Chip to 512×512 matched pairs ──
-            pairs = tile_scene_pair(
-                image_path=image_path,
-                label_path=label_raw_path,
-                chips_dir=chips_dir,
-                labels_dir=labels_dir,
-                scene_id=scene.scene_id,
-                chip_size=args.chip_size,
-                overlap=args.overlap,
-                min_valid_ratio=args.min_valid_pixels,
-                min_burn_pixels=args.min_burn_pixels,
-            )
-            chip_map[scene.scene_id] = pairs
-            logger.info(
-                "Scene %s: %d chip pairs generated", scene.scene_id, len(pairs)
-            )
+                # ── 2e. Chip to 512×512 matched pairs ──
+                pairs = tile_scene_pair(
+                    image_path=image_path,
+                    label_path=label_raw_path,
+                    chips_dir=chips_dir,
+                    labels_dir=labels_dir,
+                    scene_id=f"{scene.scene_id}_{tile_id}",
+                    chip_size=args.chip_size,
+                    overlap=args.overlap,
+                    min_valid_ratio=args.min_valid_pixels,
+                    min_burn_pixels=args.min_burn_pixels,
+                    tile_id=tile_id,
+                )
+                scene_chip_pairs.extend(pairs)
+                
+            except Exception as exc:
+                logger.error("  Failed to process tile %s for scene %s: %s", tile_id, scene.scene_id, exc)
 
-        except Exception as exc:
-            logger.error("Failed to process scene %s: %s", scene.scene_id, exc, exc_info=True)
+        if not scene_chip_pairs:
+            logger.warning("Scene %s produced 0 chips across all tiles", scene.scene_id)
             failed_scenes.append(scene.scene_id)
+        else:
+            chip_map[scene.scene_id] = scene_chip_pairs
+            logger.info("Scene %s: %d chip pairs generated", scene.scene_id, len(scene_chip_pairs))
 
     # ── 3. Split scenes ──
     logger.info("=" * 60)

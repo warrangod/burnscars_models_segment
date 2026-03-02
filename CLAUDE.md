@@ -13,6 +13,20 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - **Reusability**: Create reusable components and functions
 - **Less Code = Less Debt**: Minimize code footprint
 
+### Execution Guidelines
+
+**CRITICAL**: All code execution MUST be done exclusively through:
+- **Docker** (`docker run ...`)
+- **Docker Compose** (`docker-compose up`, `docker compose ...`)
+- **Makefile** (`make <target>`)
+
+**Forbidden**:
+- Running Python scripts directly with `python src/...`
+- Running shell scripts directly with `./script.sh`
+- Direct CLI commands outside Docker/docker-compose/makefile
+
+**Why**: This ensures consistent, reproducible environments and prevents dependency conflicts on the host machine.
+
 ### Code Style
 
 Follow PEP 8 for all Python code:
@@ -120,19 +134,19 @@ This is a burn scar detection pipeline using IBM-NASA's Prithvi-EO-2.0-300M-Burn
 
 ## Core Commands
 
+All commands must be executed through Docker, Docker Compose, or Makefile. See `Makefile` for all available targets.
+
 ### Setup and Testing
 ```bash
-# Install dependencies
-pip install -r requirements.txt
-
-# Verify installation and environment
-python test_setup.py
+# Install dependencies and verify environment (via Docker)
+make setup
+make test-setup
 ```
 
 ### Full Pipeline
 ```bash
 # Run complete pipeline (preprocessing → tiling → inference)
-./example_pipeline.sh
+make pipeline
 ```
 
 ### Individual Pipeline Steps
@@ -140,74 +154,37 @@ python test_setup.py
 **1. Data Preprocessing** (Sentinel-2 SAFE → 6-band GeoTIFF)
 ```bash
 # Single SAFE directory
-python src/data_preprocessing.py \
-  --input_safe /fs7/sentinel2/tiles/47/P/QQ/S2C_MSIL2A_YYYYMMDD*.SAFE \
-  --output_dir data/processed \
-  --date YYYY-MM-DD
+make preprocess INPUT_SAFE=/fs7/sentinel2/tiles/47/P/QQ/S2C_MSIL2A_YYYYMMDD*.SAFE
 
-# Batch processing with pattern
-python src/data_preprocessing.py \
-  --input_pattern "/fs7/sentinel2/tiles/47/P/QQ/*.SAFE" \
-  --output_dir data/processed
+# Batch processing with pattern (see Makefile for exact target)
+make preprocess-batch
 ```
 
 **2. Tiling** (Large tiles → 512x512 chips)
 ```bash
-# Single file
-python src/tiling.py \
-  --input_tif data/processed/T47PQQ_20250515_6bands.tif \
-  --output_dir data/chips \
-  --chip_size 512 \
-  --overlap 0
-
-# Batch processing
-python src/tiling.py \
-  --input_pattern "data/processed/*_6bands.tif" \
-  --output_dir data/chips
+# Via makefile
+make tile
 ```
 
 **3. Inference** (Pretrained model)
 ```bash
-python src/inference.py \
-  --input_chips data/chips \
-  --output_dir outputs/predictions \
-  --model ibm-nasa-geospatial/Prithvi-EO-2.0-300M-BurnScars \
-  --batch_size 8 \
-  --threshold 0.5 \
-  --postprocess \
-  --mosaic
+# Via makefile
+make inference
 ```
 
 **4. Training** (Finetuning with labeled data)
 ```bash
-python src/train.py \
-  --data_dir data/chips \
-  --labels_dir data/labels \
-  --output_dir outputs/models \
-  --epochs 50 \
-  --batch_size 4 \
-  --lr 0.0001 \
-  --augment
+# Via makefile
+make train
 ```
 
 **5. Visualization**
 ```bash
-# Single chip
-python src/visualize.py --mode single \
-  --image data/chips/xxx.tif \
-  --prediction outputs/predictions/xxx_pred.tif \
-  --probability outputs/predictions/xxx_prob.tif
-
-# Batch visualization
-python src/visualize.py --mode batch \
-  --chips_dir data/chips \
-  --predictions_dir outputs/predictions \
-  --max_samples 10
-
-# Summary report
-python src/visualize.py --mode report \
-  --predictions_info outputs/predictions/predictions_info.json
+# Via makefile
+make visualize
 ```
+
+**For custom parameters**: Edit `config.yaml` before running commands, or check the `Makefile` for available targets and environment variable overrides.
 
 ## Architecture
 

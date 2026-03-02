@@ -165,6 +165,16 @@ visualize:
 		--chips_dir data/chips \
 		--predictions_dir outputs/predictions $(ARGS)
 
+# Verify: plot chip RGB/NDVI vs label for visual QA
+# Usage: make verify
+#        make verify ARGS='--mode ndvi --n 12'
+verify:
+	@echo "Verifying chip-label alignment..."
+	docker compose run --rm $(SERVICE) python src/verify_chips.py \
+		--chips_dir data/chips \
+		--labels_dir data/labels \
+		--output outputs/verify_chips.png $(ARGS)
+
 # Dataset: prepare training dataset (discover scenes → extract bands → chip)
 # Usage: make dataset
 #        make dataset ARGS='--overwrite --verbose'
@@ -234,5 +244,5 @@ help:
 
 .PHONY: gen-env start dev restart shell status logs test-env doctor \
         build rebuild up down clean deepclean disk-usage \
-        preprocess tile train infer visualize dataset pipeline \
+        preprocess tile train infer visualize verify dataset pipeline \
         help
