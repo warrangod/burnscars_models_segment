@@ -45,8 +45,16 @@ logger = logging.getLogger(__name__)
 # Constants
 # ─────────────────────────────────────────────────
 
-SENTINEL2_ROOTS_NEW = ["/fs2/sentinel2/tiles"]   # 2025+
-SENTINEL2_ROOTS_OLD = ["/fs7/sentinel2/tiles"]   # pre-2025
+# Sentinel-2 SAFE archive roots — support both Docker container paths and host paths
+# Docker: /fs2 and /fs7 are mounted at /workspaces/fs2 and /workspaces/fs7
+SENTINEL2_ROOTS_NEW = [
+    "/workspaces/fs2/sentinel2/tiles",  # Docker container (2025+)
+    "/fs2/sentinel2/tiles",             # host direct
+]
+SENTINEL2_ROOTS_OLD = [
+    "/workspaces/fs7/sentinel2/tiles",  # Docker container (pre-2025)
+    "/fs7/sentinel2/tiles",             # host direct
+]
 
 BASELINE_CUT_DATE = date(2022, 1, 25)
 

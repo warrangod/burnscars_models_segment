@@ -165,10 +165,38 @@ visualize:
 		--chips_dir data/chips \
 		--predictions_dir outputs/predictions $(ARGS)
 
-# Dataset: prepare training dataset
+# Dataset: prepare training dataset (discover scenes → extract bands → chip)
+# Usage: make dataset
+#        make dataset ARGS='--overwrite --verbose'
+#        make dataset ARGS='--chip_size 512 --min_burn_pixels 5'
 dataset:
-	@echo "📦 Preparing training dataset..."
-	docker compose run --rm $(SERVICE) python test_setup.py
+	@echo "📦 Preparing training dataset (Sentinel-2 → chips)..."
+	docker compose run --rm $(SERVICE) python src/dataset_preparation.py \
+		--input_dir  data/raw/change-detection \
+		--output_dir data \
+		--chip_size  512 \
+		--min_valid_pixels 0.5 \
+		--min_burn_pixels  10 \
+		--train_ratio 0.70 \
+		--val_ratio   0.15 \
+		--seed 42 \
+		$(ARGS)
+
+# Dataset dry-run: discover and print scenes only (no extraction)
+dataset-dry-run:
+	@echo "🔍 Dry-run: discovering scenes only..."
+	docker compose run --rm $(SERVICE) python -c "
+import sys; sys.path.insert(0, 'src')
+from dataset_preparation import discover_scenes
+from data_preprocessing import find_safe_directory
+from pathlib import Path
+scenes = discover_scenes(Path('data/raw/change-detection'))
+print(f'Total scenes: {len(scenes)}')
+for s in scenes:
+    safe = find_safe_directory(s.tile_id, s.post_date) if s.tile_id and s.post_date else None
+    status = '✅' if safe else ('⚠️ Pattern C' if not s.tile_id else '❌ no SAFE')
+    print(f'  {status} [{s.category:8s}] {s.scene_id[:50]:50s}  tile={s.tile_id or "NONE":8s}  date={s.post_date}')
+"
 
 # Full pipeline: preprocess → tile → infer
 pipeline:
