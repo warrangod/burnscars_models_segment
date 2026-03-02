@@ -26,6 +26,7 @@ htmlcov/
 .coverage
 .coverage.*
 .cache
+.cache/
 nosetests.xml
 coverage.xml
 *.cover
@@ -42,5 +43,14 @@ ENV/
 env.bak/
 venv.bak/
 
+# Model checkpoints and weights (large files, not for git)
+*.ckpt
+*.pkl
+*.safetensors
+
 # Project-specific
 .claude/
+
+# Docker env overrides (generated locally)
+.env
+

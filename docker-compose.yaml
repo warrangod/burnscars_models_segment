@@ -1,0 +1,65 @@
+name: burnscars-segment
+
+services:
+  burnscars-segment-dev:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        USERNAME: ${USER}
+        USER_UID: ${UID}
+        USER_GID: ${GID}
+    image: burnscars-segment-dev:latest
+    container_name: burnscars-segment-dev
+    hostname: burnscars-segment-dev
+    network_mode: "host"
+    stdin_open: true
+    tty: true
+    user: "${UID}:${GID}"
+    working_dir: /workspaces
+    command: bash -l
+
+    # GPU access (required for PyTorch / Prithvi model)
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all          # Use all available GPUs; set to 1 for single-GPU
+              capabilities: [gpu]
+
+    environment:
+      - USER=${USER}
+      - UID=${UID}
+      - GID=${GID}
+      - PYTHONPATH=/opt/venv/lib/python3.10/site-packages
+      - PATH=/opt/venv/bin:/usr/local/bin:/usr/bin:/bin
+      - HF_HOME=/workspaces/.cache/huggingface
+      - TRANSFORMERS_CACHE=/workspaces/.cache/huggingface
+      - CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0}
+      - SEGMENT_HOME=/workspaces
+      - SEGMENT_CONFIG=/workspaces/config.yaml
+      - MPLCONFIGDIR=/tmp/matplotlib
+
+    volumes:
+      # Project files (source code and config)
+      - .:/workspaces
+
+      # User home directory access
+      - /home/${USER}:/home/${USER}
+
+      # SSH keys for git operations (read-only)
+      - ~/.ssh:/home/${USER}/.ssh:ro
+
+      # Docker socket access
+      - /var/run/docker.sock:/var/run/docker.sock
+
+      # Filesystem mounts for data access
+      - /fs1:/workspaces/fs1
+      - /fs2:/workspaces/fs2      # Sentinel-2 tiles 2025+ (primary)
+      - /fs3:/workspaces/fs3
+      - /fs4:/workspaces/fs4
+      - /fs5:/workspaces/fs5
+      - /fs6:/workspaces/fs6
+      - /fs7:/workspaces/fs7      # Sentinel-2 tiles pre-2025 (primary)
+      - /fs8:/workspaces/fs8

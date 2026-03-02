@@ -11,8 +11,8 @@ shapely
 pyproj
 
 # Deep Learning
-torch>=2.0.0
-torchvision
+# NOTE: torch + torchvision are installed by Dockerfile with explicit CUDA wheel
+# (--index-url https://download.pytorch.org/whl/cu121) — do not add here
 lightning>=2.0.0
 timm
 

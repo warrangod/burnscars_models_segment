@@ -1,0 +1,52 @@
+{
+    "name": "Burn Scar Segment Dev",
+    "dockerComposeFile": "../docker-compose.yaml",
+    "service": "burnscars-segment-dev",
+    "workspaceFolder": "/workspaces",
+    "remoteUser": "vscode",
+    "features": {},
+    "customizations": {
+        "vscode": {
+            "extensions": [
+                "ms-python.python",
+                "ms-python.vscode-pylance",
+                "ms-toolsai.jupyter",
+                "ms-vscode.makefile-tools"
+            ],
+            "settings": {
+                "python.defaultInterpreterPath": "/opt/venv/bin/python",
+                "python.terminal.activateEnvironment": false,
+                "python.venvPath": "/opt/venv",
+                "python.linting.enabled": true,
+                "python.linting.pylintEnabled": false,
+                "python.linting.ruffEnabled": true,
+                "python.analysis.typeCheckingMode": "basic",
+                "python.analysis.autoImportCompletions": true,
+                "editor.formatOnSave": true,
+                "editor.defaultFormatter": "ms-python.black-formatter",
+                "python.formatting.blackArgs": [
+                    "--line-length",
+                    "88"
+                ],
+                "files.associations": {
+                    "*.yaml": "yaml",
+                    "*.yml": "yaml",
+                    "Dockerfile*": "dockerfile",
+                    "Makefile": "makefile"
+                },
+                "terminal.integrated.defaultProfile.linux": "bash",
+                "terminal.integrated.cwd": "/workspaces"
+            }
+        }
+    },
+    "forwardPorts": [],
+    "containerEnv": {
+        "PYTHONPATH": "/opt/venv/lib/python3.10/site-packages",
+        "PATH": "/opt/venv/bin:/usr/local/bin:/usr/bin:/bin",
+        "HF_HOME": "/workspaces/.cache/huggingface",
+        "CUDA_VISIBLE_DEVICES": "0",
+        "SEGMENT_HOME": "/workspaces",
+        "SEGMENT_CONFIG": "/workspaces/config.yaml"
+    },
+    "postCreateCommand": "echo 'Burn Scar Segmentation Dev Environment Ready' && python --version && echo 'Run \"make help\" for available commands'"
+}
