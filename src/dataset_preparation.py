@@ -28,7 +28,7 @@ import random
 import re
 import sys
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -63,24 +63,25 @@ CATEGORY_MAP = {
 }
 EXCLUDED_CATEGORIES = {"Negative"}
 
-# Regex patterns for post TCI filename → (tile_id, date)
-_PATTERN_A = re.compile(
-    r"(T\d{2}[A-Z]{3})_(\d{8})_TCI_10m",          # T47PRS_20250214_TCI_10m_post.tif
-)
-_PATTERN_B = re.compile(
-    r"S2[AB]_T([A-Z0-9]{5})_(\d{8})T\d{6}_TCI_10m",  # S2A_T47PRS_20250214T034131_TCI_10m.tif
-)
+# Regex patterns for post TCI filename OR scene dirname → (tile_id, post_date)
+# Pattern A: T47PRS_20250125_TCI_10m_post.tif  (GW2B full-tile)
+_PATTERN_A = re.compile(r"(T\d{2}[A-Z]{3})_(\d{8})_TCI_10m")
+# Pattern B: S2A_T47PRS_20250214T034131_TCI_10m.tif
+_PATTERN_B = re.compile(r"S2[AB]_T([A-Z0-9]{5})_(\d{8})T\d{6}_TCI_10m")
+# Pattern D: scene dirname T47PRS_20250209_20250214_1  (GWLBDB2B R1/R2 crops)
+#   → tile=T47PRS, post_date=20250214 (second date)
+_PATTERN_D = re.compile(r"^(T\d{2}[A-Z]{3})_(\d{8})_(\d{8})_\d+$")
 
 
 def discover_scenes(input_dir: Path) -> List[SceneInfo]:
     """
     Walk input_dir (raw/change-detection/) and collect all valid scenes.
 
-    A valid scene must have:
-      - a post/ TCI .tif file
-      - a label/ (or Label/) directory with at least one .shp or .gpkg file
-
-    Negative category is excluded.
+    Handles directory layouts:
+      GW2B/{scene}/               — full-tile scenes
+      GWLBDB2B/R1/{scene}/        — AOI crops, tile+date in scene dirname
+      GWLBDB2B/R2/{scene}/        — same
+      GWLBDB2B/R3/{scene}/        — place-name scenes (Pattern C)
     """
     scenes: List[SceneInfo] = []
     input_dir = Path(input_dir)
@@ -96,38 +97,43 @@ def discover_scenes(input_dir: Path) -> List[SceneInfo]:
             logger.debug("Unknown category dir, skipping: %s", category)
             continue
 
-        for scene_dir in sorted(cat_dir.iterdir()):
-            if not scene_dir.is_dir():
+        # Collect scene dirs: may be direct children OR children of R1/R2/R3 sub-dirs
+        scene_dirs: List[Tuple[Path, str]] = []  # (scene_path, sub_group)
+        for child in sorted(cat_dir.iterdir()):
+            if not child.is_dir():
                 continue
+            if child.name.upper() in ("R1", "R2", "R3"):
+                for sub in sorted(child.iterdir()):
+                    if sub.is_dir():
+                        scene_dirs.append((sub, child.name))
+            else:
+                scene_dirs.append((child, ""))
 
-            # Locate post TCI
+        for scene_dir, sub_group in scene_dirs:
+            # ── post TCI ──
             post_tci = _find_tci(scene_dir / "post")
             if post_tci is None:
-                logger.warning("No post TCI found in %s — skipping", scene_dir)
+                logger.warning("No post TCI in %s — skipping", scene_dir)
                 continue
 
-            # Locate pre TCI (optional, logged if missing)
+            # ── pre TCI (optional) ──
             pre_tci = _find_tci(scene_dir / "pre")
             if pre_tci is None:
-                logger.warning("No pre TCI found in %s", scene_dir)
+                logger.debug("No pre TCI in %s", scene_dir)
 
-            # Locate label file
+            # ── label file ──
             label_path = _find_label(scene_dir)
             if label_path is None:
-                logger.warning("No label file found in %s — skipping", scene_dir)
+                logger.warning("No label file in %s — skipping", scene_dir)
                 continue
 
-            # Parse tile_id and date from post TCI filename
-            tile_id, post_date = parse_tile_and_date(post_tci)
-            if tile_id is None:
-                logger.info(
-                    "Pattern C scene (no tile_id in filename): %s — "
-                    "tile_id will be derived from spatial overlap",
-                    scene_dir.name,
-                )
-
-            scene_id = f"{tile_id or scene_dir.name}_{post_date.strftime('%Y%m%d') if post_date else 'NODATE'}"
+            # ── tile_id + date ──
+            tile_id, post_date = parse_tile_and_date(post_tci, scene_dir)
             is_aoi = category == "GWLBDB2B"
+
+            # Build a unique scene_id using the scene dirname (avoids collisions)
+            safe_name = re.sub(r"[^A-Za-z0-9_-]", "_", scene_dir.name)
+            scene_id = f"{category}_{sub_group}_{safe_name}" if sub_group else f"{category}_{safe_name}"
 
             scenes.append(
                 SceneInfo(
@@ -184,29 +190,43 @@ def _find_dir_case_insensitive(parent: Path, name: str) -> Optional[Path]:
 # 2. Tile/date parsing
 # ──────────────────────────────────────────────────────────────────────
 
-def parse_tile_and_date(tci_path: Path) -> Tuple[Optional[str], Optional[date]]:
+def parse_tile_and_date(
+    tci_path: Path,
+    scene_dir: Optional[Path] = None,
+) -> Tuple[Optional[str], Optional[date]]:
     """
-    Extract (tile_id, acquisition_date) from a TCI filename.
+    Extract (tile_id, post_date) from TCI filename, with fallback to scene dirname.
 
-    Pattern A: T{zone}{band}{grid}_{YYYYMMDD}_TCI_10m_{pre|post}.tif
-    Pattern B: S2X_T{tile}_{YYYYMMDDTHHMMSS}_TCI_10m.tif
-    Pattern C: No tile ID (GWLBDB2B R3) → returns (None, None)
+    Pattern A: T47PRS_20250125_TCI_10m_post.tif
+    Pattern B: S2A_T47PRS_20250214T034131_TCI_10m.tif
+    Pattern D: TCI filename like T47PRS_20250125_1.tif
+               OR scene dirname like T47PRS_20250209_20250214_1
+               → tile=T47PRS, post_date=20250214 (second date in dirname)
+    Pattern C: place-name filename (khonkaen_20260105.tif)
+               → tile=None (requires spatial lookup, handled in pipeline)
     """
     name = tci_path.stem
 
+    # Pattern A
     m = _PATTERN_A.search(name)
     if m:
-        tile_id = m.group(1)
-        acq_date = datetime.strptime(m.group(2), "%Y%m%d").date()
-        return tile_id, acq_date
+        return m.group(1), datetime.strptime(m.group(2), "%Y%m%d").date()
 
+    # Pattern B
     m = _PATTERN_B.search(name)
     if m:
-        tile_id = f"T{m.group(1)}"
-        acq_date = datetime.strptime(m.group(2), "%Y%m%d").date()
-        return tile_id, acq_date
+        return f"T{m.group(1)}", datetime.strptime(m.group(2), "%Y%m%d").date()
 
-    # Pattern C — no tile in filename
+    # Pattern D: try scene dirname  (T47PRS_20250209_20250214_1)
+    if scene_dir is not None:
+        m = _PATTERN_D.match(scene_dir.name)
+        if m:
+            tile_id   = m.group(1)                                    # T47PRS
+            post_date = datetime.strptime(m.group(3), "%Y%m%d").date()  # second date
+            return tile_id, post_date
+
+    # Pattern C — no tile derivable from filename or dirname
+    logger.info("Pattern C scene '%s' — tile_id unknown, will need spatial lookup", tci_path.name)
     return None, None
 
 
@@ -446,10 +466,14 @@ def run_pipeline(args: argparse.Namespace) -> None:
             continue
 
         try:
-            # ── 2b. Extract 6-band image ──
-            image_path = converter.extract_6bands(safe_path, scene, overwrite=args.overwrite)
+            # ── 2b. Extract 6-band image  (clipped to label AOI extent) ──
+            image_path = converter.extract_6bands(
+                safe_path, scene,
+                label_path=scene.label_path,
+                overwrite=args.overwrite,
+            )
 
-            # ── 2c. Extract cloud mask ──
+            # ── 2c. Extract cloud mask  (same clip as 6-band) ──
             with rasterio.open(image_path) as ref:
                 ref_shape = (ref.height, ref.width)
                 ref_transform = ref.transform
@@ -460,6 +484,7 @@ def run_pipeline(args: argparse.Namespace) -> None:
                 ref_shape=ref_shape,
                 ref_transform=ref_transform,
                 ref_crs=ref_crs,
+                label_path=scene.label_path,
                 overwrite=args.overwrite,
             )
 

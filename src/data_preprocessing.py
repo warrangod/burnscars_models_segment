@@ -31,8 +31,9 @@ import logging
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 
+import geopandas as gpd
 import numpy as np
 import rasterio
 from rasterio.enums import Resampling
@@ -260,20 +261,21 @@ class Sentinel2ToPrithviConverter:
         self,
         safe_path: Path,
         scene: "SceneInfo",
+        label_path: Optional[Path] = None,
         overwrite: bool = False,
     ) -> Path:
         """
-        Extract 6 bands from SAFE archive → float32 GeoTIFF.
+        Extract 6 bands from SAFE archive → float32 GeoTIFF clipped to label extent.
+
+        After stacking all 6 bands, the output is clipped to the bounding box
+        of `label_path` (the burn-scar vector file). This ensures we only keep
+        data inside the AOI where ground truth exists, regardless of category.
 
         Returns the output path (may be an existing cached file).
         """
         tile_id = scene.tile_id or "NOTILE"
         date_str = scene.post_date.strftime("%Y%m%d") if scene.post_date else "00000000"
-
-        if scene.is_aoi_crop:
-            out_path = self.output_dir / f"{scene.scene_id}_6bands_clip.tif"
-        else:
-            out_path = self.output_dir / f"{tile_id}_{date_str}_6bands.tif"
+        out_path = self.output_dir / f"{scene.scene_id}_6bands.tif"
 
         if out_path.exists() and not overwrite:
             logger.info("Cache hit: %s", out_path)
@@ -286,7 +288,7 @@ class Sentinel2ToPrithviConverter:
         acq_date = scene.post_date or date.today()
 
         # ── Read 10m bands ──
-        bands_data: list[np.ndarray] = []
+        bands_data: List[np.ndarray] = []
         profile = None
 
         for band in BANDS_10M:
@@ -307,7 +309,6 @@ class Sentinel2ToPrithviConverter:
 
         # ── Read 20m bands, resample to 10m ──
         ref_shape = (profile["height"], profile["width"])
-        ref_transform = profile["transform"]
 
         for band in BANDS_20M:
             band_file = _find_band_file(img_dir, band, "20")
@@ -322,6 +323,15 @@ class Sentinel2ToPrithviConverter:
                 arr = apply_baseline_correction(arr, acq_date)
                 bands_data.append(arr)
 
+        # ── Clip to label AOI extent (all scene types) ──
+        if label_path is not None and Path(label_path).exists():
+            bands_data, profile = self._clip_to_label_extent(
+                bands_data, profile, label_path
+            )
+        elif scene.is_aoi_crop and scene.post_tci.exists():
+            # Fallback: clip to TCI extent for legacy AOI crops
+            bands_data, profile = self._clip_to_tci(bands_data, profile, scene.post_tci)
+
         # ── Write output ──
         profile.update(
             driver="GTiff",
@@ -332,15 +342,11 @@ class Sentinel2ToPrithviConverter:
             predictor=3,       # floating-point predictor
         )
 
-        # Clip AOI if needed
-        if scene.is_aoi_crop and scene.post_tci.exists():
-            bands_data, profile = self._clip_to_tci(bands_data, profile, scene.post_tci)
-
         stack = np.stack(bands_data, axis=0)     # (6, H, W)
         with rasterio.open(out_path, "w", **profile) as dst:
             dst.write(stack)
 
-        logger.info("Wrote 6-band file: %s", out_path)
+        logger.info("Wrote 6-band file (%dx%d): %s", profile["height"], profile["width"], out_path)
         return out_path
 
     # ── Cloud mask extraction ──────────────────────
@@ -352,13 +358,15 @@ class Sentinel2ToPrithviConverter:
         ref_shape: Tuple[int, int],
         ref_transform: Affine,
         ref_crs,
+        label_path: Optional[Path] = None,
         overwrite: bool = False,
     ) -> Path:
         """
         Extract OMNI_SCL (or SCL fallback) → binary uint8 cloud mask.
 
-        Output: 1=valid pixel, 0=cloud/shadow/invalid.
-        Resampled to ref_shape with nearest-neighbour (preserves discrete classes).
+        Output is already aligned to the clipped image grid (same extent as
+        the 6-band file produced by extract_6bands).
+        Resampled with nearest-neighbour (preserves discrete SCL classes).
 
         Returns the output path.
         """
@@ -384,7 +392,6 @@ class Sentinel2ToPrithviConverter:
                 logger.warning("OMNI_SCL absent, falling back to SCL: %s", cloud_file)
             else:
                 logger.error("No SCL or OMNI_SCL found in %s — all pixels treated as valid", img_dir)
-                # Return all-valid mask
                 valid_mask = np.ones(ref_shape, dtype=np.uint8)
                 self._write_cloud_mask(out_path, valid_mask, ref_shape, ref_transform, ref_crs)
                 return out_path
@@ -393,21 +400,40 @@ class Sentinel2ToPrithviConverter:
             scl_arr = self._read_and_resample(
                 src,
                 target_shape=ref_shape,
-                resampling=Resampling.nearest,  # preserve discrete values
+                resampling=Resampling.nearest,
             )
 
         # Build validity mask: 1=valid, 0=cloud/shadow
         cloud_arr = np.zeros(ref_shape, dtype=np.uint8)
         for v in cloud_values:
-            cloud_arr[scl_arr == v] = 1     # mark cloud pixels
-        valid_mask = 1 - cloud_arr          # invert: 1=valid, 0=cloud
+            cloud_arr[scl_arr == v] = 1
+        valid_mask = (1 - cloud_arr).astype(np.uint8)   # 1=valid, 0=cloud
 
-        # Also clip AOI if scene is a crop
-        if scene.is_aoi_crop and scene.post_tci.exists():
+        # ── Clip to label AOI extent (matches 6-band clip) ──
+        # The cloud mask must share the SAME grid as the 6-band image.
+        # We re-read from the out-mask written at full-tile ref_shape and then
+        # crop it identically to what extract_6bands did.
+        if label_path is not None and Path(label_path).exists():
+            [valid_mask], _ = self._clip_to_label_extent(
+                [valid_mask.astype(np.float32)], {"transform": ref_transform, "height": ref_shape[0], "width": ref_shape[1]}, label_path
+            )
+            valid_mask = valid_mask.astype(np.uint8)
+            # Update ref_shape and transform to clipped dimensions
+            gdf = gpd.read_file(str(label_path))
+            raster_crs = ref_crs
+            if gdf.crs is not None and str(gdf.crs) != str(raster_crs):
+                gdf = gdf.to_crs(raster_crs)
+            minx, miny, maxx, maxy = gdf.total_bounds
+            clipped_h, clipped_w = valid_mask.shape
+            from rasterio.transform import from_bounds as _from_bounds
+            ref_transform = _from_bounds(minx, miny, maxx, maxy, clipped_w, clipped_h)
+            ref_shape = (clipped_h, clipped_w)
+        elif scene.is_aoi_crop and scene.post_tci.exists():
             valid_mask = self._clip_mask_to_tci(valid_mask, ref_transform, ref_crs, scene.post_tci)
+            ref_shape = valid_mask.shape
 
         self._write_cloud_mask(out_path, valid_mask, ref_shape, ref_transform, ref_crs)
-        logger.info("Wrote cloud mask: %s", out_path)
+        logger.info("Wrote cloud mask (%dx%d): %s", ref_shape[0], ref_shape[1], out_path)
         return out_path
 
     # ── Internal helpers ───────────────────────────
@@ -442,28 +468,87 @@ class Sentinel2ToPrithviConverter:
         ).astype(np.float32)
 
     @staticmethod
+    def _clip_to_label_extent(
+        bands_data: List[np.ndarray],
+        profile: dict,
+        label_path: Path,
+    ) -> Tuple[List[np.ndarray], dict]:
+        """
+        Clip a band stack to the bounding box of a vector label file.
+
+        Reads all features from the vector, reprojects to the raster CRS,
+        then clips each band array to the bbox.
+
+        Args:
+            bands_data: List of 2-D arrays (H, W) at 10m resolution.
+            profile: rasterio profile dict (must have 'transform', 'height', 'width', 'crs').
+            label_path: Path to .shp or .gpkg label file.
+
+        Returns:
+            (clipped_bands, updated_profile)
+        """
+        from rasterio.transform import rowcol
+
+        gdf = gpd.read_file(str(label_path))
+        raster_crs = profile.get("crs")
+        if raster_crs is not None and gdf.crs is not None and str(gdf.crs) != str(raster_crs):
+            gdf = gdf.to_crs(raster_crs)
+
+        minx, miny, maxx, maxy = gdf.total_bounds
+
+        transform = profile["transform"]
+        height    = profile["height"]
+        width     = profile["width"]
+
+        # Top-left and bottom-right in pixel coords
+        row_top,  col_left  = rowcol(transform, minx, maxy)
+        row_bot,  col_right = rowcol(transform, maxx, miny)
+
+        col_off = max(0, int(col_left))
+        row_off = max(0, int(row_top))
+        col_end = min(width,  int(col_right) + 1)
+        row_end = min(height, int(row_bot)   + 1)
+
+        if row_off >= row_end or col_off >= col_end:
+            logger.warning(
+                "Label extent does not overlap raster grid — returning full tile. "
+                "label_path=%s  minx=%.1f miny=%.1f maxx=%.1f maxy=%.1f",
+                label_path, minx, miny, maxx, maxy,
+            )
+            return bands_data, profile
+
+        clipped = [b[row_off:row_end, col_off:col_end] for b in bands_data]
+        new_transform = transform * Affine.translation(col_off, row_off)
+
+        new_profile = profile.copy()
+        new_profile.update(
+            height=row_end - row_off,
+            width=col_end  - col_off,
+            transform=new_transform,
+        )
+        logger.debug(
+            "Clipped to label extent: rows %d:%d  cols %d:%d  → (%d×%d)",
+            row_off, row_end, col_off, col_end,
+            row_end - row_off, col_end - col_off,
+        )
+        return clipped, new_profile
+
+    @staticmethod
     def _clip_to_tci(
-        bands_data: list[np.ndarray],
+        bands_data: List[np.ndarray],
         profile: dict,
         tci_path: Path,
-    ) -> Tuple[list[np.ndarray], dict]:
-        """Clip band stack to TCI spatial extent using windowed read."""
-        from rasterio.windows import from_bounds
+    ) -> Tuple[List[np.ndarray], dict]:
+        """Clip band stack to TCI spatial extent (legacy fallback)."""
+        from rasterio.transform import rowcol
 
         with rasterio.open(tci_path) as tci:
             tci_bounds = tci.bounds
-            tci_crs = tci.crs
 
-        # Compute window in 6-band raster coordinates
-        # We use the profile's transform (already 10m)
         transform = profile["transform"]
         height = profile["height"]
-        width = profile["width"]
+        width  = profile["width"]
 
-        from rasterio.windows import Window
-        from rasterio.transform import rowcol
-
-        # Convert TCI bounds to pixel coords in 6-band grid
         row_off_f, col_off_f = rowcol(transform, tci_bounds.left, tci_bounds.top)
         row_end_f, col_end_f = rowcol(transform, tci_bounds.right, tci_bounds.bottom)
 
@@ -473,15 +558,10 @@ class Sentinel2ToPrithviConverter:
         row_end = min(height, int(row_end_f) + 1)
 
         clipped = [b[row_off:row_end, col_off:col_end] for b in bands_data]
-
         new_transform = transform * Affine.translation(col_off, row_off)
-        profile = profile.copy()
-        profile.update(
-            height=row_end - row_off,
-            width=col_end - col_off,
-            transform=new_transform,
-        )
-        return clipped, profile
+        new_profile = profile.copy()
+        new_profile.update(height=row_end - row_off, width=col_end - col_off, transform=new_transform)
+        return clipped, new_profile
 
     @staticmethod
     def _clip_mask_to_tci(
