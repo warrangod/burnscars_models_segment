@@ -28,6 +28,7 @@ import random
 import re
 import sys
 from collections import defaultdict
+from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -35,7 +36,10 @@ from typing import Dict, List, Optional, Tuple
 import geopandas as gpd
 import numpy as np
 import rasterio
+from rasterio.enums import Resampling
 from rasterio.features import rasterize as rio_rasterize
+from rasterio.merge import merge as rio_merge
+from rasterio.warp import calculate_default_transform, reproject
 from shapely.geometry import box, mapping
 
 from data_preprocessing import (
@@ -44,6 +48,7 @@ from data_preprocessing import (
     calculate_aoi_and_date,
     get_tiles_from_aoi,
     fallback_retrieve_sentinel2_local,
+    retrieve_all_safe_candidates,
 )
 from tiling import ChipPair, tile_scene_pair
 from utils import ensure_dir, setup_logging
@@ -178,6 +183,200 @@ def _find_dir_case_insensitive(parent: Path, name: str) -> Optional[Path]:
 
 
 # ──────────────────────────────────────────────────────────────────────
+# 2. Cross-tile merge helpers
+# ──────────────────────────────────────────────────────────────────────
+
+def _is_all_nodata(raster_path: Path) -> bool:
+    """Check if a raster contains only NaN or zero values (no usable data).
+
+    Equivalent to legacy ``is_clipped_all_null`` but simplified for
+    GeoTIFF files — no xarray/geotransform dance needed.
+    """
+    with rasterio.open(raster_path) as src:
+        data = src.read()
+    return bool(np.all(np.isnan(data) | (data == 0)))
+
+
+def _reproject_raster(
+    src_path: Path,
+    dst_crs: rasterio.crs.CRS,
+    output_path: Path,
+    resampling: Resampling = Resampling.bilinear,
+) -> Path:
+    """Reproject a raster to a target CRS.
+
+    Writes a new GeoTIFF at output_path and returns the path.
+    """
+    with rasterio.open(src_path) as src:
+        transform, width, height = calculate_default_transform(
+            src.crs, dst_crs, src.width, src.height, *src.bounds,
+        )
+        profile = src.profile.copy()
+        profile.update(
+            crs=dst_crs,
+            transform=transform,
+            width=width,
+            height=height,
+            compress="lzw",
+        )
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        with rasterio.open(output_path, "w", **profile) as dst:
+            for i in range(1, src.count + 1):
+                reproject(
+                    source=rasterio.band(src, i),
+                    destination=rasterio.band(dst, i),
+                    src_transform=src.transform,
+                    src_crs=src.crs,
+                    dst_transform=transform,
+                    dst_crs=dst_crs,
+                    resampling=resampling,
+                )
+    logger.info("Reprojected %s → %s (CRS: %s)", src_path.name, output_path.name, dst_crs)
+    return output_path
+
+
+def _ensure_same_crs(
+    paths: List[Path],
+    resampling: Resampling = Resampling.bilinear,
+) -> List[Path]:
+    """Reproject rasters so all share the CRS of the first file.
+
+    Returns a new list of paths — unchanged for files that already
+    match, temporary reprojected files for those that don't.
+    """
+    if len(paths) <= 1:
+        return list(paths)
+
+    with rasterio.open(paths[0]) as ref:
+        target_crs = ref.crs
+
+    result: List[Path] = [paths[0]]
+    for p in paths[1:]:
+        with rasterio.open(p) as src:
+            src_crs = src.crs
+        if src_crs == target_crs:
+            result.append(p)
+        else:
+            logger.info(
+                "CRS mismatch: %s (%s) → reprojecting to %s",
+                p.name, src_crs, target_crs,
+            )
+            reproj_path = p.parent / f"{p.stem}_reproj{p.suffix}"
+            _reproject_raster(p, target_crs, reproj_path, resampling)
+            result.append(reproj_path)
+    return result
+
+
+def _merge_rasters(
+    paths: List[Path],
+    output_path: Path,
+    nodata: float = float("nan"),
+) -> Path:
+    """Merge multiple rasters into one using rasterio.merge.
+
+    Automatically reprojects rasters to a common CRS if they differ.
+    """
+    paths = _ensure_same_crs(paths, resampling=Resampling.bilinear)
+
+    datasets = [rasterio.open(p) for p in paths]
+    try:
+        profile = datasets[0].profile.copy()
+        merged, merged_transform = rio_merge(datasets, nodata=nodata)
+    finally:
+        for ds in datasets:
+            ds.close()
+
+    profile.update(
+        height=merged.shape[1],
+        width=merged.shape[2],
+        transform=merged_transform,
+        count=merged.shape[0],
+        compress="lzw",
+    )
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with rasterio.open(output_path, "w", **profile) as dst:
+        dst.write(merged)
+
+    logger.info("Merged %d rasters → %s", len(paths), output_path)
+    return output_path
+
+
+def _merge_cloud_masks(
+    paths: List[Path],
+    output_path: Path,
+) -> Path:
+    """Merge multiple uint8 cloud masks (1=valid, 0=cloud).
+
+    Uses ``method='max'`` so that if *any* tile says a pixel is valid
+    the merged result keeps it valid.  Reprojects to common CRS if needed.
+    """
+    # Cloud masks are uint8 — use nearest-neighbor to avoid interpolation artifacts
+    paths = _ensure_same_crs(paths, resampling=Resampling.nearest)
+
+    datasets = [rasterio.open(p) for p in paths]
+    try:
+        profile = datasets[0].profile.copy()
+        merged, merged_transform = rio_merge(
+            datasets, nodata=0, method="max",
+        )
+    finally:
+        for ds in datasets:
+            ds.close()
+
+    profile.update(
+        height=merged.shape[1],
+        width=merged.shape[2],
+        transform=merged_transform,
+        count=merged.shape[0],
+        compress="lzw",
+    )
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with rasterio.open(output_path, "w", **profile) as dst:
+        dst.write(merged)
+
+    logger.info("Merged %d cloud masks → %s", len(paths), output_path)
+    return output_path
+
+
+def _merge_same_tile_duplicates(
+    paths: List[Path],
+    output_path: Path,
+    nodata: float = float("nan"),
+) -> Path:
+    """Merge duplicate SAFE extractions for the same tile.
+
+    Input list must be pre-sorted by quality (best first).
+    Uses ``method='first'`` so the first non-nodata pixel wins — effectively
+    overlaying the best-quality image on top.
+    """
+    datasets = [rasterio.open(p) for p in paths]
+    try:
+        profile = datasets[0].profile.copy()
+        merged, merged_transform = rio_merge(
+            datasets, nodata=nodata, method="first",
+        )
+    finally:
+        for ds in datasets:
+            ds.close()
+
+    profile.update(
+        height=merged.shape[1],
+        width=merged.shape[2],
+        transform=merged_transform,
+        count=merged.shape[0],
+        compress="lzw",
+    )
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with rasterio.open(output_path, "w", **profile) as dst:
+        dst.write(merged)
+
+    logger.info(
+        "Merged %d same-tile duplicates → %s", len(paths), output_path,
+    )
+    return output_path
+
+
+# ──────────────────────────────────────────────────────────────────────
 # 3. Label rasterization  (int8: {-1, 0, 1})
 # ──────────────────────────────────────────────────────────────────────
 
@@ -238,8 +437,19 @@ def rasterize_label(
     image_nodata = np.all(np.isnan(image_data), axis=0)   # (H, W)
 
     if cloud_mask_path is not None and Path(cloud_mask_path).exists():
+        # Align cloud mask to reference raster grid to avoid shape mismatch
         with rasterio.open(cloud_mask_path) as cm:
-            cloud_valid = cm.read(1)   # uint8: 1=valid, 0=cloud
+            cloud_valid = np.zeros((height, width), dtype=np.uint8)
+            reproject(
+                source=rasterio.band(cm, 1),
+                destination=cloud_valid,
+                src_transform=cm.transform,
+                src_crs=cm.crs,
+                dst_transform=transform,
+                dst_crs=crs,
+                dst_shape=(height, width),
+                resampling=Resampling.nearest,  # preserve discrete mask values
+            )
         cloud_invalid = cloud_valid == 0
     else:
         logger.warning("No cloud mask for %s — only instrument nodata applied", output_path.stem)
@@ -280,45 +490,94 @@ def _load_vector(vector_path: Path, layer: Optional[str] = None) -> gpd.GeoDataF
 
 
 # ──────────────────────────────────────────────────────────────────────
-# 4. Dataset split (scene-level, stratified by category)
+# 4. Dataset split (chip-level, stratified by category)
 # ──────────────────────────────────────────────────────────────────────
 
-def split_scenes(
+
+@dataclass
+class ChipRow:
+    """Flat representation of one chip for splitting and manifest writing."""
+    scene_id: str
+    category: str
+    tile_id: str
+    post_date: str
+    image_chip: str
+    label_chip: str
+
+
+def _flatten_chip_map(
     scenes: List[SceneInfo],
+    chip_map: Dict[str, List[ChipPair]],
+) -> List[ChipRow]:
+    """Flatten scenes + chip_map into a flat list of ChipRow."""
+    scene_lookup = {s.scene_id: s for s in scenes}
+    rows: List[ChipRow] = []
+    for scene_id, pairs in chip_map.items():
+        scene = scene_lookup.get(scene_id)
+        if scene is None:
+            continue
+        for pair in pairs:
+            rows.append(ChipRow(
+                scene_id=pair.scene_id,
+                category=scene.category,
+                tile_id=pair.tile_id,
+                post_date=scene.post_date.isoformat() if scene.post_date else "",
+                image_chip=str(pair.image_path),
+                label_chip=str(pair.label_path),
+            ))
+    return rows
+
+
+def split_chips(
+    chip_rows: List[ChipRow],
     ratios: Tuple[float, float, float] = (0.70, 0.15, 0.15),
     seed: int = 42,
-) -> Tuple[List[SceneInfo], List[SceneInfo], List[SceneInfo]]:
+) -> Dict[str, List[ChipRow]]:
     """
-    Scene-level stratified split by category.
+    Chip-level stratified split by category.
 
-    Stratification ensures each category (GW2B / W2B / GWLBDB2B)
-    is proportionally represented in train / val / test.
+    All chips are pooled together and shuffled, then split per category
+    so that each split (train/val/test) has proportional representation
+    of every category.
     """
     assert abs(sum(ratios) - 1.0) < 1e-6, "Ratios must sum to 1.0"
     train_r, val_r, _ = ratios
 
-    by_cat: Dict[str, List[SceneInfo]] = defaultdict(list)
-    for s in scenes:
-        by_cat[s.category].append(s)
+    by_cat: Dict[str, List[ChipRow]] = defaultdict(list)
+    for row in chip_rows:
+        by_cat[row.category].append(row)
 
     rng = random.Random(seed)
-    train, val, test = [], [], []
+    train: List[ChipRow] = []
+    val: List[ChipRow] = []
+    test: List[ChipRow] = []
 
-    for cat, cat_scenes in sorted(by_cat.items()):
-        rng.shuffle(cat_scenes)
-        n = len(cat_scenes)
+    for cat in sorted(by_cat):
+        chips = by_cat[cat]
+        rng.shuffle(chips)
+        n = len(chips)
         n_train = max(1, round(n * train_r))
-        n_val   = max(0, round(n * val_r))
-        # Ensure at least 1 in test if category has ≥ 2 scenes
-        if n >= 2 and n - n_train - n_val < 1:
+        n_val = max(1, round(n * val_r)) if n >= 3 else 0
+
+        # Ensure at least 1 in test when enough chips
+        if n >= 3 and n - n_train - n_val < 1:
             n_val = max(0, n_val - 1)
 
-        train.extend(cat_scenes[:n_train])
-        val.extend(cat_scenes[n_train:n_train + n_val])
-        test.extend(cat_scenes[n_train + n_val:])
+        train.extend(chips[:n_train])
+        val.extend(chips[n_train:n_train + n_val])
+        test.extend(chips[n_train + n_val:])
 
-    logger.info("Split: train=%d  val=%d  test=%d", len(train), len(val), len(test))
-    return train, val, test
+    logger.info(
+        "Chip-level split: train=%d  val=%d  test=%d  (total=%d)",
+        len(train), len(val), len(test), len(chip_rows),
+    )
+    for cat in sorted(by_cat):
+        t = sum(1 for r in train if r.category == cat)
+        v = sum(1 for r in val if r.category == cat)
+        e = sum(1 for r in test if r.category == cat)
+        logger.info("  %s: train=%d  val=%d  test=%d", cat, t, v, e)
+
+    return {"train": train, "val": val, "test": test}
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -326,8 +585,7 @@ def split_scenes(
 # ──────────────────────────────────────────────────────────────────────
 
 def save_manifests(
-    splits: Dict[str, List[SceneInfo]],
-    chip_map: Dict[str, List[ChipPair]],
+    splits: Dict[str, List[ChipRow]],
     output_dir: Path,
 ) -> None:
     """
@@ -338,28 +596,22 @@ def save_manifests(
     """
     manifests_dir = ensure_dir(Path(output_dir) / "manifests")
 
-    for split_name, scene_list in splits.items():
+    for split_name, chip_rows in splits.items():
         out_csv = manifests_dir / f"{split_name}.csv"
-        rows_written = 0
 
         with open(out_csv, "w", newline="") as f:
             writer = csv.writer(f)
-            writer.writerow(["scene_id", "category", "tile_id", "post_date", "image_chip", "label_chip"])
+            writer.writerow([
+                "scene_id", "category", "tile_id",
+                "post_date", "image_chip", "label_chip",
+            ])
+            for row in chip_rows:
+                writer.writerow([
+                    row.scene_id, row.category, row.tile_id,
+                    row.post_date, row.image_chip, row.label_chip,
+                ])
 
-            for scene in scene_list:
-                pairs = chip_map.get(scene.scene_id, [])
-                for pair in pairs:
-                    writer.writerow([
-                        pair.scene_id,
-                        scene.category,
-                        pair.tile_id,
-                        scene.post_date.isoformat() if scene.post_date else "",
-                        str(pair.image_path),
-                        str(pair.label_path),
-                    ])
-                    rows_written += 1
-
-        logger.info("Wrote %s: %d chip pairs", out_csv, rows_written)
+        logger.info("Wrote %s: %d chip pairs", out_csv, len(chip_rows))
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -415,82 +667,187 @@ def run_pipeline(args: argparse.Namespace) -> None:
             failed_scenes.append(scene.scene_id)
             continue
             
-        scene_chip_pairs = []
+        # ── Phase A: Extract from all tiles, filter all-nodata ──
+        # For each MGRS tile, find all SAFE candidates (quality-ranked),
+        # extract each, then merge duplicates (best-quality first).
+        valid_images: List[Path] = []
+        valid_cloud_masks: List[Path] = []
+        valid_tile_ids: List[str] = []
+
         for tile_id in tiles:
-            logger.info("  -> Processing sub-tile %s for scene %s", tile_id, scene.scene_id)
-            
-            safe_path = fallback_retrieve_sentinel2_local(tile_id, scene.post_date)
-            if safe_path is None:
-                logger.warning("  SAFE not found for %s on tile %s — skipping", scene.scene_id, tile_id)
+            logger.info(
+                "  -> Extracting tile %s for scene %s",
+                tile_id, scene.scene_id,
+            )
+
+            candidates = retrieve_all_safe_candidates(
+                tile_id, scene.post_date,
+            )
+            if not candidates:
+                logger.warning(
+                    "  No usable SAFE for %s on tile %s — skipping",
+                    scene.scene_id, tile_id,
+                )
                 continue
 
-            try:
-                # ── 2b. Extract 6-band image  (clipped to label AOI extent) ──
-                image_path = converter.extract_6bands(
-                    safe_path, scene,
-                    tile_id=tile_id,
-                    label_path=scene.label_path,
-                    overwrite=args.overwrite,
+            # Extract each candidate with a unique suffix
+            per_tile_images: List[Path] = []
+            per_tile_clouds: List[Path] = []
+
+            for idx, cand in enumerate(candidates):
+                suffix = f"_{idx}" if len(candidates) > 1 else ""
+                try:
+                    image_path = converter.extract_6bands(
+                        cand.path, scene,
+                        tile_id=tile_id,
+                        label_path=scene.label_path,
+                        overwrite=args.overwrite,
+                        safe_suffix=suffix,
+                    )
+
+                    if _is_all_nodata(image_path):
+                        logger.info(
+                            "  Candidate %s is all-nodata — skipping",
+                            cand.path.name,
+                        )
+                        continue
+
+                    with rasterio.open(image_path) as ref:
+                        ref_shape = (ref.height, ref.width)
+                        ref_transform = ref.transform
+                        ref_crs = ref.crs
+
+                    cloud_mask_path = converter.extract_cloud_mask(
+                        cand.path, scene,
+                        tile_id=tile_id,
+                        ref_shape=ref_shape,
+                        ref_transform=ref_transform,
+                        ref_crs=ref_crs,
+                        label_path=scene.label_path,
+                        overwrite=args.overwrite,
+                        safe_suffix=suffix,
+                    )
+
+                    per_tile_images.append(image_path)
+                    per_tile_clouds.append(cloud_mask_path)
+
+                except Exception as exc:
+                    logger.error(
+                        "  Failed to extract candidate %s: %s",
+                        cand.path.name, exc,
+                    )
+
+            if not per_tile_images:
+                logger.info(
+                    "  Tile %s: no valid candidates after extraction",
+                    tile_id,
+                )
+                continue
+
+            # Merge same-tile duplicates (already ordered best-first)
+            if len(per_tile_images) == 1:
+                tile_image = per_tile_images[0]
+                tile_cloud = per_tile_clouds[0]
+            else:
+                tile_image = _merge_same_tile_duplicates(
+                    per_tile_images,
+                    output_path=(
+                        processed_dir
+                        / f"{scene.scene_id}_{tile_id}_dup_merged_6bands.tif"
+                    ),
+                )
+                tile_cloud = _merge_cloud_masks(
+                    per_tile_clouds,
+                    output_path=(
+                        processed_dir
+                        / f"{scene.scene_id}_{tile_id}_dup_merged_cloud.tif"
+                    ),
                 )
 
-                # ── 2c. Extract cloud mask  (same clip as 6-band) ──
-                with rasterio.open(image_path) as ref:
-                    ref_shape = (ref.height, ref.width)
-                    ref_transform = ref.transform
-                    ref_crs = ref.crs
+            valid_images.append(tile_image)
+            valid_cloud_masks.append(tile_cloud)
+            valid_tile_ids.append(tile_id)
 
-                cloud_mask_path = converter.extract_cloud_mask(
-                    safe_path, scene,
-                    tile_id=tile_id,
-                    ref_shape=ref_shape,
-                    ref_transform=ref_transform,
-                    ref_crs=ref_crs,
-                    label_path=scene.label_path,
-                    overwrite=args.overwrite,
+        if not valid_images:
+            logger.warning(
+                "Scene %s: no valid tiles after nodata filtering",
+                scene.scene_id,
+            )
+            failed_scenes.append(scene.scene_id)
+            continue
+
+        # ── Phase B: Merge (or pass through single tile) ──
+        merged_tile_id = "+".join(valid_tile_ids)
+        try:
+            if len(valid_images) == 1:
+                merged_image = valid_images[0]
+                merged_cloud = valid_cloud_masks[0]
+            else:
+                merged_image = _merge_rasters(
+                    valid_images,
+                    output_path=processed_dir
+                    / f"{scene.scene_id}_merged_6bands.tif",
+                )
+                merged_cloud = _merge_cloud_masks(
+                    valid_cloud_masks,
+                    output_path=processed_dir
+                    / f"{scene.scene_id}_merged_cloud.tif",
                 )
 
-                # ── 2d. Rasterize label (int8 {-1,0,1}) ──
-                label_raw_path = labels_raw_dir / f"{scene.scene_id}_{tile_id}_label.tif"
-                rasterize_label(
-                    vector_path=scene.label_path,
-                    reference_raster=image_path,
-                    cloud_mask_path=cloud_mask_path,
-                    output_path=label_raw_path,
-                )
+            # ── Phase C: Rasterize label ONCE on merged image ──
+            label_raw_path = (
+                labels_raw_dir / f"{scene.scene_id}_label.tif"
+            )
+            rasterize_label(
+                vector_path=scene.label_path,
+                reference_raster=merged_image,
+                cloud_mask_path=merged_cloud,
+                output_path=label_raw_path,
+            )
 
-                # ── 2e. Chip to 512×512 matched pairs ──
-                pairs = tile_scene_pair(
-                    image_path=image_path,
-                    label_path=label_raw_path,
-                    chips_dir=chips_dir,
-                    labels_dir=labels_dir,
-                    scene_id=f"{scene.scene_id}_{tile_id}",
-                    chip_size=args.chip_size,
-                    overlap=args.overlap,
-                    min_valid_ratio=args.min_valid_pixels,
-                    min_burn_pixels=args.min_burn_pixels,
-                    tile_id=tile_id,
-                )
-                scene_chip_pairs.extend(pairs)
-                
-            except Exception as exc:
-                logger.error("  Failed to process tile %s for scene %s: %s", tile_id, scene.scene_id, exc)
+            # ── Phase D: Chip ONCE from merged result ──
+            scene_chip_pairs = tile_scene_pair(
+                image_path=merged_image,
+                label_path=label_raw_path,
+                chips_dir=chips_dir,
+                labels_dir=labels_dir,
+                scene_id=scene.scene_id,
+                chip_size=args.chip_size,
+                overlap=args.overlap,
+                min_valid_ratio=args.min_valid_pixels,
+                min_burn_pixels=args.min_burn_pixels,
+                tile_id=merged_tile_id,
+            )
+
+        except Exception as exc:
+            logger.error(
+                "  Failed merge/label/chip for scene %s: %s",
+                scene.scene_id, exc,
+            )
+            failed_scenes.append(scene.scene_id)
+            continue
 
         if not scene_chip_pairs:
-            logger.warning("Scene %s produced 0 chips across all tiles", scene.scene_id)
+            logger.warning(
+                "Scene %s produced 0 chips after merge",
+                scene.scene_id,
+            )
             failed_scenes.append(scene.scene_id)
         else:
             chip_map[scene.scene_id] = scene_chip_pairs
-            logger.info("Scene %s: %d chip pairs generated", scene.scene_id, len(scene_chip_pairs))
+            logger.info(
+                "Scene %s: %d chip pairs (tiles: %s)",
+                scene.scene_id, len(scene_chip_pairs), merged_tile_id,
+            )
 
-    # ── 3. Split scenes ──
+    # ── 3. Split chips (chip-level stratified by category) ──
     logger.info("=" * 60)
-    logger.info("Step 3: Splitting scenes into train/val/test")
+    logger.info("Step 3: Splitting chips into train/val/test (chip-level stratified)")
 
-    # Exclude failed scenes from split
     successful_scenes = [s for s in scenes if s.scene_id not in failed_scenes]
-    train_scenes, val_scenes, test_scenes = split_scenes(
-        successful_scenes,
+    chip_rows = _flatten_chip_map(successful_scenes, chip_map)
+    splits = split_chips(
+        chip_rows,
         ratios=(args.train_ratio, args.val_ratio, 1.0 - args.train_ratio - args.val_ratio),
         seed=args.seed,
     )
@@ -499,11 +856,7 @@ def run_pipeline(args: argparse.Namespace) -> None:
     logger.info("=" * 60)
     logger.info("Step 4: Writing manifests")
 
-    save_manifests(
-        splits={"train": train_scenes, "val": val_scenes, "test": test_scenes},
-        chip_map=chip_map,
-        output_dir=output_dir,
-    )
+    save_manifests(splits=splits, output_dir=output_dir)
 
     # ── Summary ──
     total_chips = sum(len(v) for v in chip_map.values())
@@ -513,9 +866,9 @@ def run_pipeline(args: argparse.Namespace) -> None:
     logger.info("  Scenes processed   : %d", len(successful_scenes))
     logger.info("  Scenes failed      : %d  %s", len(failed_scenes), failed_scenes or "")
     logger.info("  Total chip pairs   : %d", total_chips)
-    logger.info("  Train scenes       : %d", len(train_scenes))
-    logger.info("  Val   scenes       : %d", len(val_scenes))
-    logger.info("  Test  scenes       : %d", len(test_scenes))
+    logger.info("  Train chips        : %d", len(splits["train"]))
+    logger.info("  Val   chips        : %d", len(splits["val"]))
+    logger.info("  Test  chips        : %d", len(splits["test"]))
     logger.info("=" * 60)
 
 
@@ -532,7 +885,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--output_dir",       default="data",
                    help="Root output directory (chips/, labels/, manifests/ written here)")
     p.add_argument("--chip_size",        type=int,   default=512)
-    p.add_argument("--overlap",          type=int,   default=0)
+    p.add_argument("--overlap",          type=int,   default=0,
+                   help="Overlap between chips in pixels (0 = no overlap)")
     p.add_argument("--min_valid_pixels", type=float, default=0.50,
                    help="Min fraction of non-NaN pixels to keep an image chip")
     p.add_argument("--min_burn_pixels",  type=int,   default=10,

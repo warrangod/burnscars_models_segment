@@ -13,6 +13,7 @@ services:
     container_name: burnscars-segment-dev
     hostname: burnscars-segment-dev
     network_mode: "host"
+    shm_size: "8g"
     stdin_open: true
     tty: true
     user: "${UID}:${GID}"

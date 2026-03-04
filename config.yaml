@@ -20,7 +20,7 @@ data:
 
   # Image specifications
   chip_size: 512
-  overlap: 0  # Overlap between chips (pixels)
+  overlap: 256  # 50% overlap between chips (pixels)
   resolution: 10  # Target resolution in meters
 
   # Normalization (HLS standard)

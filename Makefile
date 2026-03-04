@@ -127,21 +127,64 @@ preprocess:
 		--input_safe "$(SAFE)" \
 		--output_dir data/processed $(ARGS)
 
-# Tile: large GeoTIFFs → 512x512 chips
+# Tile: large GeoTIFFs → 512x512 chips (256px overlap = 50%)
 tile:
-	@echo "✂️  Tiling processed images to 512x512 chips..."
+	@echo "✂️  Tiling processed images to 512x512 chips (256px overlap)..."
 	docker compose run --rm $(SERVICE) python src/tiling.py \
 		--input_pattern "data/processed/*_6bands.tif" \
-		--output_dir data/chips $(ARGS)
+		--output_dir data/chips \
+		--chip_size 512 \
+		--overlap 256 $(ARGS)
 
-# Train: fine-tune Prithvi model
-# Usage: make train ARGS='--epochs 50 --batch_size 4'
+# Re-split manifests: chip-level stratified by category
+resplit:
+	@echo "🔀 Re-splitting manifests (chip-level stratified)..."
+	docker compose run --rm $(SERVICE) python -m src.resplit_manifests $(ARGS)
+
+# Convert manifests to split files (no training)
+splits:
+	@echo "📋 Converting manifests to split files..."
+	docker compose run --rm $(SERVICE) python -m src.train --splits-only $(ARGS)
+
+# Train: fine-tune Prithvi model via TerraTorch Python API
+# Usage: make train
+#        make train ARGS='--skip-validation'
 train:
-	@echo "🏋️  Training Prithvi model..."
-	docker compose run --rm $(SERVICE) python src/train.py \
-		--data_dir data/chips \
-		--labels_dir data/labels \
-		--output_dir outputs/models $(ARGS)
+	@echo "🏋️  Training Prithvi model via TerraTorch..."
+	docker compose run --rm $(SERVICE) python -m src.train $(ARGS)
+
+# Evaluate: run terratorch test on best checkpoint
+# Usage: make evaluate CKPT=outputs/training/checkpoints/best.ckpt
+evaluate:
+	@if [ -z "$(CKPT)" ]; then \
+		echo "❌ Please provide CKPT parameter"; \
+		echo "Usage: make evaluate CKPT=outputs/training/checkpoints/best.ckpt"; \
+		exit 1; \
+	fi
+	@echo "📊 Running TerraTorch test evaluation..."
+	docker compose run --rm $(SERVICE) terratorch test \
+		-c configs/terratorch_burnscars.yaml \
+		--ckpt_path "$(CKPT)" $(ARGS)
+
+# Evaluate with detailed report (JSON + confusion matrix + per-sample CSV)
+# Usage: make evaluate-report CKPT=outputs/training/checkpoints/best.ckpt
+evaluate-report:
+	@if [ -z "$(CKPT)" ]; then \
+		echo "❌ Please provide CKPT parameter"; \
+		echo "Usage: make evaluate-report CKPT=outputs/training/checkpoints/best.ckpt"; \
+		exit 1; \
+	fi
+	@echo "📊 Generating evaluation report..."
+	docker compose run --rm $(SERVICE) python -m src.evaluate \
+		--config configs/terratorch_burnscars.yaml \
+		--manifest data/manifests/test.csv \
+		--checkpoint "$(CKPT)" \
+		--output outputs/evaluation $(ARGS)
+
+# Full training pipeline: train + evaluate
+# Usage: make train-pipeline
+train-pipeline: train
+	@echo "✅ Training complete. Run 'make evaluate-report CKPT=<path>' for evaluation."
 
 # Infer: run inference on chips
 # Usage: make infer CHIPS=data/chips ARGS="--batch_size 8 --device cuda"
@@ -185,6 +228,7 @@ dataset:
 		--input_dir  data/raw/change-detection \
 		--output_dir data \
 		--chip_size  512 \
+		--overlap    256 \
 		--min_valid_pixels 0.5 \
 		--min_burn_pixels  10 \
 		--train_ratio 0.70 \
@@ -230,7 +274,11 @@ help:
 	@echo "🛰️  Pipeline Commands:"
 	@echo "  make preprocess SAFE=<path>        Sentinel-2 SAFE → 6-band GeoTIFF"
 	@echo "  make tile                          Tile processed images → 512x512 chips"
-	@echo "  make train ARGS='...'              Fine-tune Prithvi model"
+	@echo "  make splits                        Convert manifests to split files"
+	@echo "  make train                         Fine-tune Prithvi model via TerraTorch"
+	@echo "  make evaluate CKPT=<path>          Run TerraTorch test evaluation"
+	@echo "  make evaluate-report CKPT=<path>   Generate detailed evaluation report"
+	@echo "  make train-pipeline                Train + evaluate (full pipeline)"
 	@echo "  make infer CHIPS=<path> ARGS='...' Run inference on chips"
 	@echo "  make visualize                     Generate prediction visualizations"
 	@echo "  make dataset                       Prepare training dataset"
@@ -244,5 +292,6 @@ help:
 
 .PHONY: gen-env start dev restart shell status logs test-env doctor \
         build rebuild up down clean deepclean disk-usage \
-        preprocess tile train infer visualize verify dataset pipeline \
+        preprocess tile resplit splits train evaluate evaluate-report train-pipeline \
+        infer visualize verify dataset pipeline \
         help

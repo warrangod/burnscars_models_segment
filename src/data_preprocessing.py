@@ -29,6 +29,7 @@ from __future__ import annotations
 import glob
 import logging
 import re
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -39,6 +40,7 @@ import numpy as np
 import rasterio
 from rasterio.enums import Resampling
 from rasterio.transform import Affine
+from rasterio.warp import reproject as rio_reproject
 
 logger = logging.getLogger(__name__)
 
@@ -96,6 +98,15 @@ class ExtractionResult:
     label_raw: Path            # int8, {-1, 0, 1}
 
 
+@dataclass
+class SAFECandidate:
+    """A SAFE archive scored by quality metadata from L2A_QUALITY.xml."""
+    path: Path
+    cloud_over_land_pct: float
+    nodata_pct: float
+    quality_score: float  # 200 - (cloud + nodata), higher = better
+
+
 # ─────────────────────────────────────────────────
 # SAFE directory helpers
 # ─────────────────────────────────────────────────
@@ -111,6 +122,38 @@ def _iter_safe_dirs_for_tile(roots: list[str], zone: str, band1: str, band2: str
                 yield entry
 
 
+# Cache: (root, zone, band1, band2) → list of (safe_name, safe_path)
+_SAFE_DIR_CACHE: dict[tuple, list[tuple[str, Path]]] = {}
+
+
+def _iter_safe_dirs_for_tile_cached(
+    roots: list[str], zone: str, band1: str, band2: str,
+) -> list[tuple[str, Path]]:
+    """Return cached list of (safe_dirname, Path) for a tile grid cell.
+
+    Caches the directory listing so repeated calls for the same tile
+    (across scenes) avoid re-scanning network filesystems.
+    """
+    key = (zone, band1, band2)
+    if key in _SAFE_DIR_CACHE:
+        return _SAFE_DIR_CACHE[key]
+
+    entries: list[tuple[str, Path]] = []
+    for root in roots:
+        tile_dir = Path(root) / zone / band1 / band2
+        if not tile_dir.is_dir():
+            continue
+        # os.scandir is faster than Path.iterdir on network FS
+        import os
+        with os.scandir(str(tile_dir)) as it:
+            for de in it:
+                if de.name.endswith(".SAFE") and de.is_dir(follow_symlinks=True):
+                    entries.append((de.name, Path(de.path)))
+    entries.sort(key=lambda x: x[0])
+    _SAFE_DIR_CACHE[key] = entries
+    return entries
+
+
 def _parse_safe_date(safe_name: str) -> Optional[date]:
     """Extract acquisition date from SAFE directory name."""
     for part in safe_name.split("_"):
@@ -120,6 +163,144 @@ def _parse_safe_date(safe_name: str) -> Optional[date]:
             except ValueError:
                 pass
     return None
+
+
+def _parse_safe_processing_ts(safe_name: str) -> str:
+    """Extract processing timestamp from SAFE dirname for unique caching.
+
+    E.g. ``S2C_MSIL2A_..._T47PRS_20250102T063551.SAFE`` → ``T063551``.
+    Looks for the last ``YYYYMMDDThhmmss`` token and returns the time part.
+    """
+    for part in reversed(safe_name.replace(".SAFE", "").split("_")):
+        m = re.fullmatch(r"\d{8}(T\d{6})", part)
+        if m:
+            return m.group(1)
+    return ""
+
+
+def _parse_quality_xml(
+    safe_path: Path,
+    tile_id: str,
+) -> Tuple[float, float]:
+    """Read cloud-over-land and nodata percentages from L2A_QUALITY.xml.
+
+    Returns ``(cloud_over_land_pct, nodata_pct)``.
+    Falls back to ``(100.0, 100.0)`` on any error so the SAFE scores
+    poorly but is not silently dropped.
+    """
+    try:
+        granule_root = safe_path / "GRANULE"
+        if not granule_root.is_dir():
+            return 100.0, 100.0
+        granules = [g for g in granule_root.iterdir() if g.is_dir()]
+        if not granules:
+            return 100.0, 100.0
+        chosen = next(
+            (g for g in granules if tile_id in g.name), granules[0],
+        )
+        quality_xml = chosen / "QI_DATA" / "L2A_QUALITY.xml"
+        if not quality_xml.exists():
+            logger.debug("L2A_QUALITY.xml not found in %s", chosen)
+            return 100.0, 100.0
+
+        tree = ET.parse(quality_xml)
+        root = tree.getroot()
+
+        cloud_pct = 100.0
+        nodata_pct = 100.0
+
+        # Iterate all <value> elements regardless of XML namespace
+        for value_el in root.iter():
+            if not value_el.tag.endswith("}value") and value_el.tag != "value":
+                continue
+            name = value_el.get("name", "")
+            text = (value_el.text or "").strip()
+            if not text:
+                continue
+            if name == "CLOUDY_PIXEL_OVER_LAND_PERCENTAGE":
+                cloud_pct = float(text)
+            elif name == "NODATA_PIXEL_PERCENTAGE":
+                nodata_pct = float(text)
+
+        return cloud_pct, nodata_pct
+    except Exception as exc:
+        logger.warning(
+            "Failed to parse L2A_QUALITY.xml in %s: %s", safe_path, exc,
+        )
+        return 100.0, 100.0
+
+
+def retrieve_all_safe_candidates(
+    tile_id: str,
+    target_date: date,
+    date_tolerance_days: int = 1,
+) -> List[SAFECandidate]:
+    """Find all matching SAFEs for a tile+date window, scored by quality.
+
+    Returns a list sorted by ``quality_score`` (descending, best first).
+    SAFEs with ``cloud_over_land_pct == 100`` are filtered out.
+
+    Uses a cached directory listing so repeated calls for the same tile
+    (common when multiple scenes share MGRS tiles) are near-instant.
+    """
+    if len(tile_id) < 5:
+        logger.warning("Invalid tile_id: %s", tile_id)
+        return []
+
+    zone = tile_id[1:3]
+    band1 = tile_id[3]
+    band2 = tile_id[4:]
+
+    roots = SENTINEL2_ROOTS_NEW + SENTINEL2_ROOTS_OLD
+
+    window_start = target_date - timedelta(days=date_tolerance_days)
+    window_end = target_date + timedelta(days=date_tolerance_days)
+
+    # Use cached listing — avoids re-scanning network FS for same tile
+    all_entries = _iter_safe_dirs_for_tile_cached(roots, zone, band1, band2)
+
+    candidates: List[SAFECandidate] = []
+    seen_names: set = set()
+    for safe_name, safe_path in all_entries:
+        if safe_name in seen_names:
+            continue
+        seen_names.add(safe_name)
+
+        # Fast date filter from filename (no I/O needed)
+        acq_date = _parse_safe_date(safe_name)
+        if acq_date is None:
+            continue
+        if not (window_start <= acq_date <= window_end):
+            continue
+
+        # Only parse XML for date-matched SAFEs (expensive I/O)
+        cloud_pct, nodata_pct = _parse_quality_xml(safe_path, tile_id)
+
+        if cloud_pct >= 100.0:
+            logger.info(
+                "Rejecting SAFE (100%% cloud over land): %s",
+                safe_name,
+            )
+            continue
+
+        quality_score = 200.0 - (cloud_pct + nodata_pct)
+        candidates.append(SAFECandidate(
+            path=safe_path,
+            cloud_over_land_pct=cloud_pct,
+            nodata_pct=nodata_pct,
+            quality_score=quality_score,
+        ))
+
+    candidates.sort(key=lambda c: c.quality_score, reverse=True)
+
+    for c in candidates:
+        logger.info(
+            "SAFE candidate: %s  cloud=%.1f%%  nodata=%.1f%%  score=%.1f",
+            c.path.name, c.cloud_over_land_pct, c.nodata_pct,
+            c.quality_score,
+        )
+
+    return candidates
 
 
 def calculate_aoi_and_date(scene_dir: Path, label_path: Path, post_tci: Path) -> Tuple[Optional[gpd.GeoDataFrame], Optional[date]]:
@@ -381,13 +562,18 @@ class Sentinel2ToPrithviConverter:
         tile_id: str,
         label_path: Optional[Path] = None,
         overwrite: bool = False,
+        safe_suffix: str = "",
     ) -> Path:
         """
         Extract 6 bands from SAFE archive → float32 GeoTIFF clipped to label extent.
 
         Uses a two-step caching strategy (doc §3.3):
-          1. Full-tile extraction → {tile_id}_{YYYYMMDD}_6bands.tif (shared cache)
-          2. Clip to label AOI   → {scene_id}_6bands_clip.tif (per-scene output)
+          1. Full-tile extraction → {tile_id}_{YYYYMMDD}_{proc_ts}_6bands.tif
+          2. Clip to label AOI   → {scene_id}_{tile_id}{suffix}_6bands_clip.tif
+
+        Args:
+            safe_suffix: Disambiguator for duplicate SAFEs (e.g. "_0", "_1").
+                Empty string for single candidates.
 
         Returns the clipped output path (or full-tile path if no clipping needed).
         """
@@ -395,9 +581,17 @@ class Sentinel2ToPrithviConverter:
             scene.post_date.strftime("%Y%m%d") if scene.post_date else "00000000"
         )
 
-        # Paths per doc §3.3
-        full_tile_path = self.output_dir / f"{tile_id}_{date_str}_6bands.tif"
-        clip_path = self.output_dir / f"{scene.scene_id}_6bands_clip.tif"
+        # Include processing timestamp so duplicate SAFEs get separate caches
+        proc_ts = _parse_safe_processing_ts(safe_path.name)
+        ts_part = f"_{proc_ts}" if proc_ts else ""
+
+        full_tile_path = (
+            self.output_dir / f"{tile_id}_{date_str}{ts_part}_6bands.tif"
+        )
+        clip_path = (
+            self.output_dir
+            / f"{scene.scene_id}_{tile_id}{safe_suffix}_6bands_clip.tif"
+        )
 
         # ── Check clipped cache first ──
         if clip_path.exists() and not overwrite:
@@ -522,6 +716,7 @@ class Sentinel2ToPrithviConverter:
         ref_crs,
         label_path: Optional[Path] = None,
         overwrite: bool = False,
+        safe_suffix: str = "",
     ) -> Path:
         """
         Extract OMNI_SCL (or SCL fallback) → binary uint8 cloud mask.
@@ -530,9 +725,15 @@ class Sentinel2ToPrithviConverter:
         the 6-band file produced by extract_6bands).
         Resampled with nearest-neighbour (preserves discrete SCL classes).
 
+        Args:
+            safe_suffix: Disambiguator for duplicate SAFEs (e.g. "_0", "_1").
+
         Returns the output path.
         """
-        out_path = self.output_dir / f"{scene.scene_id}_cloud_mask.tif"
+        out_path = (
+            self.output_dir
+            / f"{scene.scene_id}_{tile_id}{safe_suffix}_cloud_mask.tif"
+        )
 
         if out_path.exists() and not overwrite:
             return out_path
@@ -557,41 +758,28 @@ class Sentinel2ToPrithviConverter:
                 self._write_cloud_mask(out_path, valid_mask, ref_shape, ref_transform, ref_crs)
                 return out_path
 
+        # Read SCL at native resolution (preserves spatial info)
         with rasterio.open(cloud_file) as src:
-            scl_arr = self._read_and_resample(
-                src,
-                target_shape=ref_shape,
-                resampling=Resampling.nearest,
-            )
+            scl_native = src.read(1)
+            scl_transform = src.transform
+            scl_crs = src.crs
 
-        # Build validity mask: 1=valid, 0=cloud/shadow
-        cloud_arr = np.zeros(ref_shape, dtype=np.uint8)
+        # Build validity mask at native resolution: 1=valid, 0=cloud/shadow
+        valid_native = np.ones(scl_native.shape, dtype=np.uint8)
         for v in cloud_values:
-            cloud_arr[scl_arr == v] = 1
-        valid_mask = (1 - cloud_arr).astype(np.uint8)   # 1=valid, 0=cloud
+            valid_native[scl_native == v] = 0
 
-        # ── Clip to label AOI extent (matches 6-band clip) ──
-        # The cloud mask must share the SAME grid as the 6-band image.
-        # We re-read from the out-mask written at full-tile ref_shape and then
-        # crop it identically to what extract_6bands did.
-        if label_path is not None and Path(label_path).exists():
-            [valid_mask], _ = self._clip_to_label_extent(
-                [valid_mask.astype(np.float32)], {"transform": ref_transform, "height": ref_shape[0], "width": ref_shape[1]}, label_path
-            )
-            valid_mask = valid_mask.astype(np.uint8)
-            # Update ref_shape and transform to clipped dimensions
-            gdf = gpd.read_file(str(label_path))
-            raster_crs = ref_crs
-            if gdf.crs is not None and str(gdf.crs) != str(raster_crs):
-                gdf = gdf.to_crs(raster_crs)
-            minx, miny, maxx, maxy = gdf.total_bounds
-            clipped_h, clipped_w = valid_mask.shape
-            from rasterio.transform import from_bounds as _from_bounds
-            ref_transform = _from_bounds(minx, miny, maxx, maxy, clipped_w, clipped_h)
-            ref_shape = (clipped_h, clipped_w)
-        elif scene.is_aoi_crop and scene.post_tci.exists():
-            valid_mask = self._clip_mask_to_tci(valid_mask, ref_transform, ref_crs, scene.post_tci)
-            ref_shape = valid_mask.shape
+        # Reproject to match the clipped 6-band grid exactly
+        valid_mask = np.zeros(ref_shape, dtype=np.uint8)
+        rio_reproject(
+            source=valid_native,
+            destination=valid_mask,
+            src_transform=scl_transform,
+            src_crs=scl_crs,
+            dst_transform=ref_transform,
+            dst_crs=ref_crs,
+            resampling=Resampling.nearest,
+        )
 
         self._write_cloud_mask(out_path, valid_mask, ref_shape, ref_transform, ref_crs)
         logger.info("Wrote cloud mask (%dx%d): %s", ref_shape[0], ref_shape[1], out_path)
