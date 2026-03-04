@@ -242,6 +242,26 @@ dataset-dry-run:
 	docker compose run --rm $(SERVICE) python src/dry_run.py
 
 
+# Predict: AOI + date → Sentinel-2 retrieval → inference → prediction rasters
+# Usage: make predict AOI=path/to/aoi.shp DATE=2026-02-04 CKPT=path/to/checkpoint.ckpt
+#        make predict AOI=... DATE=... CKPT=... THRESHOLD=0.4 OVERLAP=128
+predict:
+	@if [ -z "$(AOI)" ] || [ -z "$(DATE)" ] || [ -z "$(CKPT)" ]; then \
+		echo "❌ Please provide AOI, DATE, and CKPT parameters"; \
+		echo "Usage: make predict AOI=path/to/aoi.shp DATE=2026-02-04 CKPT=path/to/checkpoint.ckpt"; \
+		exit 1; \
+	fi
+	@echo "🔥 Running prediction pipeline: AOI=$(AOI) DATE=$(DATE)"
+	docker compose run --rm $(SERVICE) python -m src.predict \
+		--aoi $(AOI) \
+		--date $(DATE) \
+		--checkpoint $(CKPT) \
+		--output outputs/predictions \
+		--threshold $(or $(THRESHOLD),0.5) \
+		--overlap $(or $(OVERLAP),256) \
+		--device cuda \
+		--verbose $(ARGS)
+
 # Full pipeline: preprocess → tile → infer
 pipeline:
 	@echo "🔄 Running full pipeline via example_pipeline.sh..."
@@ -279,6 +299,7 @@ help:
 	@echo "  make evaluate CKPT=<path>          Run TerraTorch test evaluation"
 	@echo "  make evaluate-report CKPT=<path>   Generate detailed evaluation report"
 	@echo "  make train-pipeline                Train + evaluate (full pipeline)"
+	@echo "  make predict AOI=<shp> DATE=<YYYY-MM-DD> CKPT=<path>  End-to-end prediction"
 	@echo "  make infer CHIPS=<path> ARGS='...' Run inference on chips"
 	@echo "  make visualize                     Generate prediction visualizations"
 	@echo "  make dataset                       Prepare training dataset"
@@ -293,5 +314,5 @@ help:
 .PHONY: gen-env start dev restart shell status logs test-env doctor \
         build rebuild up down clean deepclean disk-usage \
         preprocess tile resplit splits train evaluate evaluate-report train-pipeline \
-        infer visualize verify dataset pipeline \
+        infer visualize verify dataset predict pipeline \
         help
