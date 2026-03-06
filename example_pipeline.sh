@@ -25,14 +25,14 @@ python src/data_preprocessing.py \
 PROCESSED_FILE=$(find "$OUTPUT_BASE/processed" -name "*_6bands.tif" | head -1)
 echo "Processed file: $PROCESSED_FILE"
 
-# Step 2: Tiling (Large tile -> 512x512 chips)
+# Step 2: Tiling (Large tile -> 256x256 chips)
 echo ""
-echo "Step 2: Tiling into 512x512 chips..."
+echo "Step 2: Tiling into 256x256 chips..."
 python src/tiling.py \
   --input_tif "$PROCESSED_FILE" \
   --output_dir "$OUTPUT_BASE/chips" \
-  --chip_size 512 \
-  --overlap 0 \
+  --chip_size 256 \
+  --overlap 128 \
   --min_valid_pixels 0.5
 
 # Step 3: Inference (Pretrained Prithvi model)

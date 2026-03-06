@@ -19,8 +19,8 @@ data:
     - "B12"  # SWIR 2
 
   # Image specifications
-  chip_size: 512
-  overlap: 256  # 50% overlap between chips (pixels)
+  chip_size: 256
+  overlap: 128  # 50% overlap between chips (pixels)
   resolution: 10  # Target resolution in meters
 
   # Normalization (HLS standard)

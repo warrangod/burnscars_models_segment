@@ -127,14 +127,14 @@ preprocess:
 		--input_safe "$(SAFE)" \
 		--output_dir data/processed $(ARGS)
 
-# Tile: large GeoTIFFs → 512x512 chips (256px overlap = 50%)
+# Tile: large GeoTIFFs → 256x256 chips (128px overlap = 50%)
 tile:
-	@echo "✂️  Tiling processed images to 512x512 chips (256px overlap)..."
+	@echo "✂️  Tiling processed images to 256x256 chips (128px overlap)..."
 	docker compose run --rm $(SERVICE) python src/tiling.py \
 		--input_pattern "data/processed/*_6bands.tif" \
 		--output_dir data/chips \
-		--chip_size 512 \
-		--overlap 256 $(ARGS)
+		--chip_size 256 \
+		--overlap 128 $(ARGS)
 
 # Re-split manifests: chip-level stratified by category
 resplit:
@@ -163,7 +163,7 @@ evaluate:
 	fi
 	@echo "📊 Running TerraTorch test evaluation..."
 	docker compose run --rm $(SERVICE) terratorch test \
-		-c configs/terratorch_burnscars.yaml \
+		-c configs/terratorch_burnscars_cli.yaml \
 		--ckpt_path "$(CKPT)" $(ARGS)
 
 # Evaluate with detailed report (JSON + confusion matrix + per-sample CSV)
@@ -180,6 +180,16 @@ evaluate-report:
 		--manifest data/manifests/test.csv \
 		--checkpoint "$(CKPT)" \
 		--output outputs/evaluation $(ARGS)
+
+# Evaluate golden survey datasets using shapefile ground truth
+# Usage: make evaluate-golden
+#        make evaluate-golden ARGS='--burn-field burn_stage --verbose'
+evaluate-golden:
+	@echo "📊 Evaluating golden survey datasets..."
+	docker compose run --rm $(SERVICE) python -m src.evaluate_golden_survey \
+		--predictions-dir outputs/predictions \
+		--golden-dir data/golden-survey-datasets \
+		--output-dir outputs/evaluation_golden_survey $(ARGS)
 
 # Full training pipeline: train + evaluate
 # Usage: make train-pipeline
@@ -227,8 +237,8 @@ dataset:
 	docker compose run --rm $(SERVICE) python src/dataset_preparation.py \
 		--input_dir  data/raw/change-detection \
 		--output_dir data \
-		--chip_size  512 \
-		--overlap    256 \
+		--chip_size  256 \
+		--overlap    128 \
 		--min_valid_pixels 0.5 \
 		--min_burn_pixels  10 \
 		--train_ratio 0.70 \
@@ -267,6 +277,32 @@ pipeline:
 	@echo "🔄 Running full pipeline via example_pipeline.sh..."
 	docker compose run --rm $(SERVICE) bash example_pipeline.sh
 
+# Predict from separate band files (no intermediate chip files)
+# Usage: make predict-from-bands BANDS_DIR=/fs6/sugarcane_burn_scars/demo-v2/processing/KHON_KAEN/2026-02-04 CKPT=outputs/training/logs/version_11/checkpoints/burnscars-epoch=60-val_loss=0.0000.ckpt
+#        make predict-from-bands BANDS_DIR=... CKPT=... OUTPUT=outputs/predictions/my_area CHIP_SIZE=256 OVERLAP=128 THRESHOLD=0.5
+# Note: /fs1-/fs8 paths are auto-converted to /workspaces/fs1-/workspaces/fs8 for Docker
+predict-from-bands:
+	@if [ -z "$(BANDS_DIR)" ] || [ -z "$(CKPT)" ]; then \
+		echo "❌ Please provide BANDS_DIR and CKPT parameters"; \
+		echo "Usage: make predict-from-bands BANDS_DIR=/path/to/bands CKPT=path/to/checkpoint.ckpt"; \
+		exit 1; \
+	fi
+	@# Convert host paths to Docker paths (/fs1-/fs8 -> /workspaces/fs1-/workspaces/fs8)
+	@DOCKER_BANDS_DIR=$$(echo "$(BANDS_DIR)" | sed 's|^/fs\([1-8]\)|/workspaces/fs\1|'); \
+	echo "🔥 Running prediction from separate band files"; \
+	echo "  Host path: $(BANDS_DIR)"; \
+	echo "  Docker path: $$DOCKER_BANDS_DIR"; \
+	docker compose run --rm $(SERVICE) python -m src.predict_from_bands \
+		--bands-dir $$DOCKER_BANDS_DIR \
+		--checkpoint $(CKPT) \
+		--output $(or $(OUTPUT),outputs/predictions/from_bands) \
+		--chip-size $(or $(CHIP_SIZE),256) \
+		--overlap $(or $(OVERLAP),128) \
+		--threshold $(or $(THRESHOLD),0.5) \
+		--device cuda \
+		--batch-size $(or $(BATCH_SIZE),64) \
+		$(ARGS)
+
 # ========== HELP ==========
 
 help:
@@ -293,13 +329,15 @@ help:
 	@echo ""
 	@echo "🛰️  Pipeline Commands:"
 	@echo "  make preprocess SAFE=<path>        Sentinel-2 SAFE → 6-band GeoTIFF"
-	@echo "  make tile                          Tile processed images → 512x512 chips"
+	@echo "  make tile                          Tile processed images → 256x256 chips"
 	@echo "  make splits                        Convert manifests to split files"
 	@echo "  make train                         Fine-tune Prithvi model via TerraTorch"
 	@echo "  make evaluate CKPT=<path>          Run TerraTorch test evaluation"
 	@echo "  make evaluate-report CKPT=<path>   Generate detailed evaluation report"
+	@echo "  make evaluate-golden ARGS='...'    Evaluate golden survey datasets using shapefile GT"
 	@echo "  make train-pipeline                Train + evaluate (full pipeline)"
 	@echo "  make predict AOI=<shp> DATE=<YYYY-MM-DD> CKPT=<path>  End-to-end prediction"
+	@echo "  make predict-from-bands BANDS_DIR=<path> CKPT=<path>  Prediction from separate band files"
 	@echo "  make infer CHIPS=<path> ARGS='...' Run inference on chips"
 	@echo "  make visualize                     Generate prediction visualizations"
 	@echo "  make dataset                       Prepare training dataset"
@@ -313,6 +351,6 @@ help:
 
 .PHONY: gen-env start dev restart shell status logs test-env doctor \
         build rebuild up down clean deepclean disk-usage \
-        preprocess tile resplit splits train evaluate evaluate-report train-pipeline \
-        infer visualize verify dataset predict pipeline \
+        preprocess tile resplit splits train evaluate evaluate-report evaluate-golden train-pipeline \
+        infer visualize verify dataset predict predict-from-bands pipeline \
         help
