@@ -196,6 +196,21 @@ evaluate-golden:
 train-pipeline: train
 	@echo "✅ Training complete. Run 'make evaluate-report CKPT=<path>' for evaluation."
 
+# TensorBoard: monitor training metrics in browser
+# Usage: make tensorboard
+#        make tensorboard PORT=6006
+#        make tensorboard LOGDIR=outputs/training/logs
+tensorboard:
+	@echo "📊 Starting TensorBoard on port $(or $(PORT),6006)..."
+	@echo "🌐 Open http://localhost:$(or $(PORT),6006)/ in your browser"
+	docker compose run --rm -p $(or $(PORT),6006):6006 $(SERVICE) tensorboard --logdir $(or $(LOGDIR),outputs/training/logs) --host 0.0.0.0 --port 6006
+
+# Check training logs availability
+check-logs:
+	@echo "📁 Checking training logs..."
+	@ls -la outputs/training/logs/ 2>/dev/null || echo "❌ No logs directory found"
+	@find outputs/training/logs/ -name "events.out.tfevents.*" 2>/dev/null | head -5 || echo "❌ No TensorBoard event files found (run training first)"
+
 # Infer: run inference on chips
 # Usage: make infer CHIPS=data/chips ARGS="--batch_size 8 --device cuda"
 infer:
@@ -234,7 +249,7 @@ verify:
 #        make dataset ARGS='--chip_size 512 --min_burn_pixels 5'
 dataset:
 	@echo "📦 Preparing training dataset (Sentinel-2 → chips)..."
-	docker compose run --rm $(SERVICE) python src/dataset_preparation.py \
+	docker compose run --rm $(SERVICE) python -m src.dataset_preparation \
 		--input_dir  data/raw/change-detection \
 		--output_dir data \
 		--chip_size  256 \
@@ -332,6 +347,8 @@ help:
 	@echo "  make tile                          Tile processed images → 256x256 chips"
 	@echo "  make splits                        Convert manifests to split files"
 	@echo "  make train                         Fine-tune Prithvi model via TerraTorch"
+	@echo "  make tensorboard [PORT=6006]       Start TensorBoard to monitor training"
+	@echo "  make check-logs                    Check if training logs exist"
 	@echo "  make evaluate CKPT=<path>          Run TerraTorch test evaluation"
 	@echo "  make evaluate-report CKPT=<path>   Generate detailed evaluation report"
 	@echo "  make evaluate-golden ARGS='...'    Evaluate golden survey datasets using shapefile GT"
@@ -351,6 +368,6 @@ help:
 
 .PHONY: gen-env start dev restart shell status logs test-env doctor \
         build rebuild up down clean deepclean disk-usage \
-        preprocess tile resplit splits train evaluate evaluate-report evaluate-golden train-pipeline \
+        preprocess tile resplit splits train evaluate evaluate-report evaluate-golden train-pipeline tensorboard check-logs \
         infer visualize verify dataset predict predict-from-bands pipeline \
         help

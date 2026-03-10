@@ -192,7 +192,7 @@ make visualize
 
 ```
 Sentinel-2 SAFE        → data_preprocessing.py → 6-band GeoTIFF (10m resolution)
-  (.SAFE directory)                              (B02,B03,B04,B08,B11,B12)
+  (.SAFE directory)                              (B02,B03,B04,B8A,B11,B12)
                                                            ↓
                         → tiling.py            → 512x512 chips + metadata JSON
                                                            ↓
@@ -208,7 +208,7 @@ Sentinel-2 SAFE        → data_preprocessing.py → 6-band GeoTIFF (10m resolut
   1. Blue (B02) - 10m
   2. Green (B03) - 10m
   3. Red (B04) - 10m
-  4. Narrow NIR (B08) - 10m
+  4. Narrow NIR (B8A) - 20m → **must resample to 10m**
   5. SWIR (B11) - 20m → **must resample to 10m**
   6. SWIR 2 (B12) - 20m → **must resample to 10m**
 
@@ -292,7 +292,7 @@ Modify `config.yaml` for custom settings rather than passing many CLI arguments.
 
 **"No chip files found"**: Verify preprocessing and tiling completed successfully with `ls -lh data/processed/` and `ls -lh data/chips/`
 
-**Wrong band order**: Prithvi requires bands in exact order (B02,B03,B04,B08,B11,B12). The preprocessing script handles this automatically.
+**Wrong band order**: Prithvi requires bands in exact order (B02,B03,B04,B8A,B11,B12). The preprocessing script handles this automatically.
 
 **Missing geospatial metadata**: All intermediate files must preserve CRS and transform attributes. Use rasterio profile copying, not raw numpy arrays.
 

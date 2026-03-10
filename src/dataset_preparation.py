@@ -49,6 +49,7 @@ from src.data_preprocessing import (
     calculate_aoi_and_date,
     get_tiles_from_aoi,
     fallback_retrieve_sentinel2_local,
+    process_scene_raster,
     retrieve_all_safe_candidates,
 )
 from src.tiling import ChipPair, tile_scene_pair
@@ -630,182 +631,39 @@ def _process_scene_worker(args_tuple: Tuple) -> Tuple[str, List[ChipPair], str]:
     (scene, processed_dir, labels_raw_dir, chips_dir, labels_dir,
      chip_size, overlap, min_valid_pixels, min_burn_pixels, overwrite) = args_tuple
 
-    from src.data_preprocessing import (
-        Sentinel2ToPrithviConverter,
-        calculate_aoi_and_date,
-        get_tiles_from_aoi,
-        retrieve_all_safe_candidates,
-    )
+    from src.data_preprocessing import process_scene_raster
     from src.tiling import tile_scene_pair
-    from src.utils import ensure_dir
-    import geopandas as gpd
-    import rasterio
-    from shapely.geometry import box
 
     scene_id = scene.scene_id
 
     try:
-        # Determine AOI, date and matching tiles
         if scene.post_date is None or scene.aoi_bounds is None:
             return scene_id, [], "no_date_or_aoi"
 
-        aoi_gdf_loop = gpd.GeoDataFrame(
-            {"geometry": [box(*scene.aoi_bounds)]}, crs="EPSG:4326",
+        # Step 1: Extract 6-band + cloud mask (final-cache-only)
+        final_image, final_cloud = process_scene_raster(
+            scene_id=scene_id,
+            post_date=scene.post_date,
+            aoi_bounds=tuple(scene.aoi_bounds),
+            output_dir=Path(processed_dir),
+            label_path=scene.label_path,
+            tci_path=scene.post_tci,
+            is_aoi_crop=scene.is_aoi_crop,
         )
 
-        tiles = get_tiles_from_aoi(aoi_gdf_loop)
-        if not tiles:
-            return scene_id, [], "no_tiles"
-
-        # Check for existing *_final_6bands.tif
-        final_image_path = Path(processed_dir) / f"{scene_id}_final_6bands.tif"
-        final_cloud_path = Path(processed_dir) / f"{scene_id}_final_cloud.tif"
-        final_label_path = Path(labels_raw_dir) / f"{scene_id}_label.tif"
-
-        if final_image_path.exists():
-            # Use pre-existing final files
-            merged_tile_id = "final"
-
-            # Ensure label file exists
-            if not final_label_path.exists():
-                from dataset_preparation import rasterize_label
-                rasterize_label(
-                    vector_path=scene.label_path,
-                    reference_raster=final_image_path,
-                    cloud_mask_path=final_cloud_path if final_cloud_path.exists() else None,
-                    output_path=final_label_path,
-                )
-
-            # Chip directly from final files
-            scene_chip_pairs = tile_scene_pair(
-                image_path=final_image_path,
-                label_path=final_label_path,
-                chips_dir=Path(chips_dir),
-                labels_dir=Path(labels_dir),
-                scene_id=scene_id,
-                chip_size=chip_size,
-                overlap=overlap,
-                min_valid_ratio=min_valid_pixels,
-                min_burn_pixels=min_burn_pixels,
-                tile_id=merged_tile_id,
-            )
-
-            if not scene_chip_pairs:
-                return scene_id, [], "no_chips_from_final"
-
-            return scene_id, scene_chip_pairs, "success_from_final"
-
-        # Phase A: Extract from all tiles
-        converter = Sentinel2ToPrithviConverter(output_dir=Path(processed_dir))
-
-        valid_images: List[Path] = []
-        valid_cloud_masks: List[Path] = []
-        valid_tile_ids: List[str] = []
-
-        for tile_id in tiles:
-            candidates = retrieve_all_safe_candidates(
-                tile_id, scene.post_date,
-            )
-            if not candidates:
-                continue
-
-            per_tile_images: List[Path] = []
-            per_tile_clouds: List[Path] = []
-
-            for idx, cand in enumerate(candidates):
-                suffix = f"_{idx}" if len(candidates) > 1 else ""
-                try:
-                    image_path = converter.extract_6bands(
-                        cand.path, scene,
-                        tile_id=tile_id,
-                        label_path=scene.label_path,
-                        overwrite=overwrite,
-                        safe_suffix=suffix,
-                    )
-
-                    # Check for all-nodata
-                    with rasterio.open(image_path) as src:
-                        data = src.read()
-                    if np.all(np.isnan(data) | (data == 0)):
-                        continue
-
-                    with rasterio.open(image_path) as ref:
-                        ref_shape = (ref.height, ref.width)
-                        ref_transform = ref.transform
-                        ref_crs = ref.crs
-
-                    cloud_mask_path = converter.extract_cloud_mask(
-                        cand.path, scene,
-                        tile_id=tile_id,
-                        ref_shape=ref_shape,
-                        ref_transform=ref_transform,
-                        ref_crs=ref_crs,
-                        label_path=scene.label_path,
-                        overwrite=overwrite,
-                        safe_suffix=suffix,
-                    )
-
-                    per_tile_images.append(image_path)
-                    per_tile_clouds.append(cloud_mask_path)
-
-                except Exception:
-                    pass
-
-            if not per_tile_images:
-                continue
-
-            # Merge same-tile duplicates
-            if len(per_tile_images) == 1:
-                tile_image = per_tile_images[0]
-                tile_cloud = per_tile_clouds[0]
-            else:
-                from dataset_preparation import _merge_same_tile_duplicates, _merge_cloud_masks
-                tile_image = _merge_same_tile_duplicates(
-                    per_tile_images,
-                    output_path=Path(processed_dir) / f"{scene_id}_{tile_id}_dup_merged_6bands.tif",
-                )
-                tile_cloud = _merge_cloud_masks(
-                    per_tile_clouds,
-                    output_path=Path(processed_dir) / f"{scene_id}_{tile_id}_dup_merged_cloud.tif",
-                )
-
-            valid_images.append(tile_image)
-            valid_cloud_masks.append(tile_cloud)
-            valid_tile_ids.append(tile_id)
-
-        if not valid_images:
-            return scene_id, [], "no_valid_tiles"
-
-        # Phase B: Merge multi-tile results
-        merged_tile_id = "+".join(valid_tile_ids)
-
-        if len(valid_images) == 1:
-            merged_image = valid_images[0]
-            merged_cloud = valid_cloud_masks[0]
-        else:
-            from dataset_preparation import _merge_rasters, _merge_cloud_masks
-            merged_image = _merge_rasters(
-                valid_images,
-                output_path=Path(processed_dir) / f"{scene_id}_merged_6bands.tif",
-            )
-            merged_cloud = _merge_cloud_masks(
-                valid_cloud_masks,
-                output_path=Path(processed_dir) / f"{scene_id}_merged_cloud.tif",
-            )
-
-        # Phase C: Rasterize label
+        # Step 2: Rasterize label
         label_raw_path = Path(labels_raw_dir) / f"{scene_id}_label.tif"
-        from dataset_preparation import rasterize_label
-        rasterize_label(
-            vector_path=scene.label_path,
-            reference_raster=merged_image,
-            cloud_mask_path=merged_cloud,
-            output_path=label_raw_path,
-        )
+        if not label_raw_path.exists() or overwrite:
+            rasterize_label(
+                vector_path=scene.label_path,
+                reference_raster=final_image,
+                cloud_mask_path=final_cloud,
+                output_path=label_raw_path,
+            )
 
-        # Phase D: Chip
+        # Step 3: Chip
         scene_chip_pairs = tile_scene_pair(
-            image_path=merged_image,
+            image_path=final_image,
             label_path=label_raw_path,
             chips_dir=Path(chips_dir),
             labels_dir=Path(labels_dir),
@@ -814,11 +672,11 @@ def _process_scene_worker(args_tuple: Tuple) -> Tuple[str, List[ChipPair], str]:
             overlap=overlap,
             min_valid_ratio=min_valid_pixels,
             min_burn_pixels=min_burn_pixels,
-            tile_id=merged_tile_id,
+            tile_id="final",
         )
 
         if not scene_chip_pairs:
-            return scene_id, [], "no_chips_after_merge"
+            return scene_id, [], "no_chips"
 
         return scene_id, scene_chip_pairs, "success"
 
@@ -944,7 +802,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Root of labeled change-detection scenes")
     p.add_argument("--output_dir",       default="data",
                    help="Root output directory (chips/, labels/, manifests/ written here)")
-    p.add_argument("--chip_size",        type=int,   default=512)
+    p.add_argument("--chip_size",        type=int,   default=256)
     p.add_argument("--overlap",          type=int,   default=0,
                    help="Overlap between chips in pixels (0 = no overlap)")
     p.add_argument("--min_valid_pixels", type=float, default=0.50,

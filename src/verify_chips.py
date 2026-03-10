@@ -23,9 +23,9 @@ def load_chip_rgb(path: Path) -> np.ndarray:
 
 
 def load_chip_ndvi(path: Path) -> np.ndarray:
-    """Load 6-band chip and compute NDVI from NIR (B08) and Red (B04)."""
+    """Load 6-band chip and compute NDVI from NIR (B8A) and Red (B04)."""
     with rasterio.open(path) as src:
-        nir = src.read(4).astype(np.float32)  # B08
+        nir = src.read(4).astype(np.float32)  # B8A (band 4 = index 3)
         red = src.read(3).astype(np.float32)  # B04
     denom = nir + red
     ndvi = np.where(denom != 0, (nir - red) / denom, 0.0)

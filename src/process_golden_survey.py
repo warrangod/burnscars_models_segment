@@ -5,12 +5,18 @@ Process golden survey datasets into chips with proper 6-band Sentinel-2 imagery.
 
 This script:
 1. Reads golden survey datasets (shapefile labels)
-2. Retrieves proper 6-band Sentinel-2 imagery using Sentinel2ToPrithviConverter
-3. Creates chips with proper band order (B02, B03, B04, B08, B11, B12) and baseline correction
+2. Retrieves proper 6-band Sentinel-2 imagery using unified process_scene_raster()
+3. Creates chips with proper band order (B02, B03, B04, B8A, B11, B12) and baseline correction
 4. Rasterizes shapefile polygons to create int8 label chips (-1=cloud/nodata, 0=no burn, 1=burn)
 5. Randomly selects a percentage of chips to add to the training dataset
 6. Copies selected chips to data/chips and data/labels
 7. Updates data/manifests with the new chips
+
+Uses unified process_scene_raster() for:
+- Automatic duplicate handling (best SAFE selection)
+- Multi-tile merge
+- Small AOI padding (general feature, enabled by default)
+- Cloud mask extraction
 
 Usage (via Makefile / Docker):
     python -m src.process_golden_survey \\
@@ -26,6 +32,7 @@ import logging
 import random
 import shutil
 import sys
+from datetime import datetime
 from pathlib import Path
 
 import numpy as np
@@ -35,11 +42,8 @@ from tqdm import tqdm
 
 from src.utils import ensure_dir, setup_logging
 from src.data_preprocessing import (
-    Sentinel2ToPrithviConverter,
     SceneInfo,
-    calculate_aoi_and_date,
-    get_tiles_from_aoi,
-    retrieve_all_safe_candidates,
+    process_scene_raster,
 )
 from src.dataset_preparation import rasterize_label
 
@@ -50,100 +54,28 @@ CHIP_SIZE = 256
 OVERLAP = 128
 
 
-def pad_raster_to_min_size(
-    raster_path: Path,
-    min_width: int,
-    min_height: int,
-    output_path: Path | None = None,
-) -> Path:
-    """Pad a raster with nodata to reach minimum size.
+def extract_post_date_from_label(label_path: Path) -> date | None:
+    """Extract post_date from golden survey label filename.
 
-    For 6-band images: uses np.nan as nodata
-    For label masks: uses -1 as nodata
+    Filename format: {name}_{pre_date}_{post_date}.shp
+    Example: khonkaen1_20260127_20260204.shp
+    Returns: date(2026, 2, 4) for post_date
 
-    Args:
-        raster_path: Path to input raster
-        min_width: Minimum width in pixels
-        min_height: Minimum height in pixels
-        output_path: Optional output path (default: overwrites input)
-
-    Returns:
-        Path to padded raster
+    Use post_date for Sentinel-2 discovery because:
+    - Post-burning date shows burn scars clearly
+    - Pre-burning date is baseline (no burns visible)
     """
-    with rasterio.open(raster_path) as src:
-        data = src.read()
-        profile = src.profile.copy()
-        src_width = src.width
-        src_height = src.height
-        src_transform = src.transform
-
-    # Check if padding is needed
-    if src_width >= min_width and src_height >= min_height:
-        return raster_path
-
-    # Calculate padding
-    pad_width = max(0, min_width - src_width)
-    pad_height = max(0, min_height - src_height)
-
-    # Distribute padding on both sides (centered)
-    pad_left = pad_width // 2
-    pad_right = pad_width - pad_left
-    pad_top = pad_height // 2
-    pad_bottom = pad_height - pad_top
-
-    # Determine nodata value based on dtype
-    if profile['count'] == 1:
-        # Label mask - use -1
-        nodata_value = -1
-        fill_value = -1
-    else:
-        # 6-band image - use NaN
-        nodata_value = np.nan
-        fill_value = np.nan
-
-    # Pad data
-    padded_data = np.full(
-        (profile['count'], min_height, min_width),
-        fill_value,
-        dtype=data.dtype,
-    )
-
-    # Place original data in center
-    padded_data[
-        :,
-        pad_top:pad_top + src_height,
-        pad_left:pad_left + src_width,
-    ] = data
-
-    # Update transform for padded image
-    # The new origin is shifted by (pad_left * pixel_width, pad_top * pixel_height)
-    from rasterio.transform import Affine
-    pixel_width = src_transform.a
-    pixel_height = src_transform.e
-    origin_x = src_transform.c - pad_left * pixel_width
-    origin_y = src_transform.f - pad_top * pixel_height
-    new_transform = Affine.translation(origin_x, origin_y) * Affine.scale(pixel_width, pixel_height)
-
-    # Update profile
-    profile.update(
-        width=min_width,
-        height=min_height,
-        transform=new_transform,
-        nodata=nodata_value,
-    )
-
-    # Write padded raster
-    if output_path is None:
-        output_path = raster_path.with_stem(f"{raster_path.stem}_padded")
-
-    with rasterio.open(output_path, 'w', **profile) as dst:
-        dst.write(padded_data)
-
-    log.info("Padded %s: %dx%d -> %dx%d (padded: L=%d R=%d T=%d B=%d)",
-             raster_path.name, src_width, src_height, min_width, min_height,
-             pad_left, pad_right, pad_top, pad_bottom)
-
-    return output_path
+    stem = label_path.stem
+    parts = stem.split('_')
+    if len(parts) < 3:
+        log.warning("Cannot parse date from label filename: %s", label_path.name)
+        return None
+    post_date_str = parts[-1]
+    try:
+        return datetime.strptime(post_date_str, "%Y%m%d").date()
+    except ValueError as e:
+        log.warning("Cannot parse post_date %s from %s: %s", post_date_str, label_path.name, e)
+        return None
 
 
 def create_chips_from_scene(
@@ -157,6 +89,9 @@ def create_chips_from_scene(
 ) -> list[dict]:
     """Create chips from a scene.
 
+    Note: Padding is already applied in process_scene_raster() for small AOIs.
+    This function assumes image and label are already at least chip_size in dimensions.
+
     Returns:
         List of chip information dicts
     """
@@ -166,21 +101,10 @@ def create_chips_from_scene(
     chips_info = []
     stride = chip_size - overlap
 
-    # Pad image and label if they are smaller than chip_size
-    with rasterio.open(image_path) as img_src:
-        img_width, img_height = img_src.width, img_src.height
-
-    padded_image = image_path
-    padded_label = label_path
-
-    if img_width < chip_size or img_height < chip_size:
-        log.info("Scene %s is smaller than chip size (%dx%d < %dx%d), padding...",
-                 scene_id, img_width, img_height, chip_size, chip_size)
-        padded_image = pad_raster_to_min_size(image_path, chip_size, chip_size)
-        padded_label = pad_raster_to_min_size(label_path, chip_size, chip_size)
-
-    with rasterio.open(padded_image) as img_src, \
-         rasterio.open(padded_label) as label_src:
+    # Image and label should already be padded by process_scene_raster()
+    # for small AOIs. Verify dimensions.
+    with rasterio.open(image_path) as img_src, \
+         rasterio.open(label_path) as label_src:
 
         img_width, img_height = img_src.width, img_src.height
         img_profile = img_src.profile.copy()
@@ -257,76 +181,38 @@ def create_chips_from_scene(
 
 
 
-def _ensure_same_crs(paths: list[Path], resampling) -> list[Path]:
-    """Reproject rasters so all share the CRS of the first file."""
-    if len(paths) <= 1:
-        return list(paths)
-    
-    import rasterio
-    from rasterio.enums import Resampling
-    
-    with rasterio.open(paths[0]) as src:
-        target_crs = src.crs
-    
-    result: list[Path] = [paths[0]]
-    for p in paths[1:]:
-        with rasterio.open(p) as src:
-            src_crs = src.crs
-        if src_crs == target_crs:
-            result.append(p)
-        else:
-            import numpy as np
-            from rasterio.warp import calculate_default_transform, reproject
-            
-            reproj_path = p.parent / f"{p.stem}_reproj{p.suffix}"
-            with rasterio.open(p) as src:
-                transform, width, height = calculate_default_transform(
-                    src.crs, target_crs, src.width, src.height, *src.bounds,
-                )
-                profile = src.profile.copy()
-                profile.update(
-                    crs=target_crs,
-                    transform=transform,
-                    width=width,
-                    height=height,
-                    compress="lzw",
-                )
-                with rasterio.open(reproj_path, 'w', **profile) as dst:
-                    for i in range(1, src.count + 1):
-                        reproject(
-                            source=rasterio.band(src, i),
-                            destination=rasterio.band(dst, i),
-                            src_transform=src.transform,
-                            src_crs=src.crs,
-                            dst_transform=transform,
-                            dst_crs=target_crs,
-                            resampling=resampling,
-                        )
-            result.append(reproj_path)
-    return result
-
-
 def process_golden_survey_datasets(
     golden_dir: Path,
     temp_chips_dir: Path,
     temp_labels_dir: Path,
+    processed_dir: Path,
     chip_size: int = CHIP_SIZE,
     overlap: int = OVERLAP,
 ) -> list[dict]:
     """Process all golden survey datasets into chips.
 
-    Uses Sentinel2ToPrithviConverter to extract proper 6-band Sentinel-2 imagery
-    with correct band order (B02, B03, B04, B08, B11, B12) and baseline correction.
+    Uses unified process_scene_raster() function with golden survey support:
+    - Automatic duplicate handling (best SAFE selection)
+    - Multi-tile merge
+    - Small AOI padding (general feature, enabled by default)
+    - Cloud mask extraction
+
+    Args:
+        golden_dir: Directory containing golden survey datasets
+        temp_chips_dir: Temporary directory for chip outputs
+        temp_labels_dir: Temporary directory for label outputs
+        processed_dir: Directory for final processed outputs (GOLDEN_*_final.tif)
+        chip_size: Target chip size (default: 256)
+        overlap: Overlap between chips (default: 128)
+
+    Returns:
+        List of chip information dicts
     """
     ensure_dir(temp_chips_dir)
     ensure_dir(temp_labels_dir)
+    ensure_dir(processed_dir)
 
     all_chips_info = []
-    temp_images_dir = temp_chips_dir / "../images_golden_temp"
-    ensure_dir(temp_images_dir)
-
-    # Initialize converter with output directory
-    converter = Sentinel2ToPrithviConverter(output_dir=Path(temp_images_dir))
 
     # Find all golden survey directories
     scene_dirs = [d for d in golden_dir.iterdir() if d.is_dir()]
@@ -343,7 +229,20 @@ def process_golden_survey_datasets(
             continue
         shp_path = shp_files[0]
 
-        # Try to find post TCI for date extraction
+        # Extract post_date from label filename
+        post_date = extract_post_date_from_label(shp_path)
+        if post_date is None:
+            log.warning("Could not extract post_date from %s, skipping", scene_id)
+            continue
+
+        # Calculate AOI bounds from shapefile
+        import geopandas as gpd
+        aoi_gdf = gpd.read_file(shp_path)
+        aoi_bounds = tuple(aoi_gdf.total_bounds)
+
+        log.info("Processing %s: post_date=%s, bounds=%s", scene_id, post_date, aoi_bounds)
+
+        # Try to find post TCI (optional, for reference only)
         post_dir = scene_dir / "post"
         post_tci = None
         if post_dir.exists():
@@ -351,177 +250,44 @@ def process_golden_survey_datasets(
             if post_tci_files:
                 post_tci = post_tci_files[0]
 
-        # Calculate AOI and post_date using the helper function
-        aoi_gdf, post_date = calculate_aoi_and_date(scene_dir, shp_path, post_tci or Path(""))
-
-        if post_date is None:
-            log.warning("Could not extract date from %s, skipping", scene_id)
-            continue
-
-        # Get MGRS tiles from AOI
-        tiles = get_tiles_from_aoi(aoi_gdf)
-        if not tiles:
-            log.warning("No MGRS tiles found for %s, skipping", scene_id)
-            continue
-
-        log.info("Processing %s: post_date=%s, tiles=%s", scene_id, post_date, tiles)
-
-        # Find best SAFE candidates for each tile
-        valid_images = []
-        valid_cloud_masks = []
-        valid_tile_ids = []
-
-        for tile_id in tiles:
-            candidates = retrieve_all_safe_candidates(
-                tile_id=tile_id,
-                target_date=post_date,
-                date_tolerance_days=3,
-            )
-
-            if not candidates:
-                log.info("No SAFE candidates found for tile %s", tile_id)
-                continue
-
-            # Use the best candidate (highest quality score)
-            best_candidate = candidates[0]
-            log.info("Using SAFE: %s (score=%.1f)", best_candidate.path.name, best_candidate.quality_score)
-
-            # Create a SceneInfo for the converter
-            scene_info = SceneInfo(
-                scene_id=scene_id,
-                category="GOLDEN",
-                pre_tci=Path(""),
-                post_tci=post_tci or Path(""),
-                label_path=shp_path,
-                post_date=post_date,
-                aoi_bounds=aoi_gdf.total_bounds if aoi_gdf is not None else None,
-                is_aoi_crop=True,  # Golden survey data are AOI crops
-            )
-
-            try:
-                # Extract 6 bands with proper baseline correction
-                image_path = converter.extract_6bands(
-                    safe_path=best_candidate.path,
-                    scene=scene_info,
-                    tile_id=tile_id,
-                    label_path=shp_path,
-                    overwrite=False,
-                )
-
-                # Check for all-nodata
-                with rasterio.open(image_path) as src:
-                    data = src.read()
-                if np.all(np.isnan(data) | (data == 0)):
-                    log.warning("Extracted image is all nodata, skipping tile %s", tile_id)
-                    continue
-
-                # Get reference shape, transform, CRS from extracted image
-                with rasterio.open(image_path) as ref:
-                    ref_shape = (ref.height, ref.width)
-                    ref_transform = ref.transform
-                    ref_crs = ref.crs
-
-                # Extract cloud mask
-                cloud_mask_path = converter.extract_cloud_mask(
-                    safe_path=best_candidate.path,
-                    scene=scene_info,
-                    tile_id=tile_id,
-                    ref_shape=ref_shape,
-                    ref_transform=ref_transform,
-                    ref_crs=ref_crs,
-                    label_path=shp_path,
-                    overwrite=False,
-                )
-
-                valid_images.append(image_path)
-                valid_cloud_masks.append(cloud_mask_path)
-                valid_tile_ids.append(tile_id)
-
-            except Exception as e:
-                log.error("Failed to extract bands for tile %s: %s", tile_id, e)
-                continue
-
-        if not valid_images:
-            log.warning("No valid images extracted for %s, skipping", scene_id)
-            continue
-
-        # Merge multi-tile results if needed
-        if len(valid_images) == 1:
-            merged_image = valid_images[0]
-            merged_cloud = valid_cloud_masks[0]
-            merged_tile_id = valid_tile_ids[0]
-        else:
-            from rasterio.merge import merge as rio_merge
-            from rasterio.enums import Resampling
-            # Ensure all images have the same CRS before merging
-            valid_images = _ensure_same_crs(valid_images, Resampling.bilinear)
-            valid_cloud_masks = _ensure_same_crs(valid_cloud_masks, Resampling.nearest)
-            # Merge images
-            datasets = [rasterio.open(p) for p in valid_images]
-            try:
-                merged_image_path = temp_images_dir / f"{scene_id}_merged_6bands.tif"
-                profile = datasets[0].profile.copy()
-                merged, merged_transform = rio_merge(datasets, nodata=np.nan)
-            finally:
-                for ds in datasets:
-                    ds.close()
-
-            profile.update(
-                height=merged.shape[1],
-                width=merged.shape[2],
-                transform=merged_transform,
-                count=merged.shape[0],
-                compress="lzw",
-            )
-            with rasterio.open(merged_image_path, 'w', **profile) as dst:
-                dst.write(merged)
-            merged_image = merged_image_path
-
-            # Merge cloud masks (use max so any valid pixel stays valid)
-            cloud_datasets = [rasterio.open(p) for p in valid_cloud_masks]
-            try:
-                merged_cloud_path = temp_images_dir / f"{scene_id}_merged_cloud.tif"
-                profile = cloud_datasets[0].profile.copy()
-                merged_cloud, merged_transform = rio_merge(
-                    cloud_datasets, nodata=0, method="max"
-                )
-            finally:
-                for ds in cloud_datasets:
-                    ds.close()
-
-            profile.update(
-                height=merged_cloud.shape[1],
-                width=merged_cloud.shape[2],
-                transform=merged_transform,
-                count=merged_cloud.shape[0],
-                compress="lzw",
-            )
-            with rasterio.open(merged_cloud_path, 'w', **profile) as dst:
-                dst.write(merged_cloud)
-            merged_cloud = merged_cloud_path
-
-            merged_tile_id = "+".join(valid_tile_ids)
-
-        log.info("Using merged image from tile(s): %s", merged_tile_id)
-
-        # Rasterize shapefile using the proper label rasterization function
-        # This produces int8 labels with: 1=burn, 0=no burn, -1=cloud/nodata
-        label_raster_path = temp_labels_dir / f"{scene_id}_label.tif"
         try:
+            # Use unified process_scene_raster() with golden survey support
+            final_image, final_cloud = process_scene_raster(
+                scene_id=scene_id,
+                post_date=post_date,
+                aoi_bounds=aoi_bounds,
+                output_dir=Path(processed_dir),
+                label_path=shp_path,
+                tci_path=post_tci or Path(""),
+                is_aoi_crop=True,
+                chip_size=chip_size,
+                # Using default enable_padding=True → auto-padding for small AOI
+            )
+
+            # Handle GOLDEN_ prefix by renaming/moving files
+            golden_image = Path(processed_dir) / f"GOLDEN_{scene_id}_final.tif"
+            golden_cloud = Path(processed_dir) / f"GOLDEN_{scene_id}_final_cloud.tif"
+
+            # Rename with GOLDEN_ prefix
+            shutil.move(str(final_image), str(golden_image))
+            shutil.move(str(final_cloud), str(golden_cloud))
+
+            # Update paths for subsequent processing
+            final_image = golden_image
+            final_cloud = golden_cloud
+
+            # Rasterize label using the (possibly padded) final image as reference
+            label_raster_path = Path(temp_labels_dir) / f"GOLDEN_{scene_id}_label.tif"
             rasterize_label(
                 vector_path=shp_path,
-                reference_raster=merged_image,
-                cloud_mask_path=merged_cloud,
+                reference_raster=final_image,
+                cloud_mask_path=final_cloud,
                 output_path=label_raster_path,
             )
-        except Exception as e:
-            log.error("Failed to rasterize %s: %s", scene_id, e)
-            continue
 
-        # Create chips
-        try:
+            # Create chips from the processed image
             chips = create_chips_from_scene(
-                image_path=merged_image,
+                image_path=final_image,
                 label_path=label_raster_path,
                 scene_id=scene_id,
                 output_chips_dir=temp_chips_dir,
@@ -531,8 +297,9 @@ def process_golden_survey_datasets(
             )
             all_chips_info.extend(chips)
             log.info("  Created %d chips from %s", len(chips), scene_id)
+
         except Exception as e:
-            log.error("Failed to create chips from %s: %s", scene_id, e)
+            log.error("Failed to process %s: %s", scene_id, e)
             continue
 
     return all_chips_info
@@ -675,6 +442,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Temporary directory for all generated chips",
     )
     parser.add_argument(
+        "--processed-dir",
+        type=Path,
+        default=Path("data/processed"),
+        help="Directory for final processed outputs (GOLDEN_*_final.tif)",
+    )
+    parser.add_argument(
         "--target-chips-dir",
         type=Path,
         default=Path("data/chips"),
@@ -752,6 +525,7 @@ def main(argv: list[str] | None = None) -> int:
         golden_dir=args.golden_dir,
         temp_chips_dir=args.temp_chips_dir,
         temp_labels_dir=args.temp_chips_dir / "../labels_golden_temp",
+        processed_dir=args.processed_dir,
         chip_size=args.chip_size,
         overlap=args.overlap,
     )

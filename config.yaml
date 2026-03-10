@@ -14,7 +14,7 @@ data:
     - "B02"  # Blue
     - "B03"  # Green
     - "B04"  # Red
-    - "B08"  # Narrow NIR
+    - "B8A"  # Narrow NIR (NOT B08!)
     - "B11"  # SWIR
     - "B12"  # SWIR 2
 

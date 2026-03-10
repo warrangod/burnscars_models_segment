@@ -5,12 +5,12 @@ Sentinel2ToPrithviConverter — extract 6-band GeoTIFF + OMNI_SCL cloud mask
 from a Sentinel-2 L2A SAFE directory for use with Prithvi-EO-2.0-300M-BurnScars.
 
 Band order (fixed, matches Prithvi config):
-  [0] B02 Blue  (10m native)
-  [1] B03 Green (10m native)
-  [2] B04 Red   (10m native)
-  [3] B08 NIR   (10m native)
-  [4] B11 SWIR1 (20m → bilinear 10m)
-  [5] B12 SWIR2 (20m → bilinear 10m)
+  [0] B02  Blue       (10m native)
+  [1] B03  Green      (10m native)
+  [2] B04  Red        (10m native)
+  [3] B8A  Narrow-NIR (20m → bilinear 10m)  ** NOT B08 **
+  [4] B11  SWIR1      (20m → bilinear 10m)
+  [5] B12  SWIR2      (20m → bilinear 10m)
 
 Baseline correction (acquisitions after 2022-01-25):
   reflectance = (DN - 1000) / 10000.0
@@ -62,9 +62,9 @@ SENTINEL2_ROOTS_OLD = [
 BASELINE_CUT_DATE = date(2022, 1, 25)
 
 # 10m bands: read as-is
-BANDS_10M = ["B02", "B03", "B04", "B08"]
-# 20m bands: resample to 10m with bilinear
-BANDS_20M = ["B11", "B12"]
+BANDS_10M = ["B02", "B03", "B04"]
+# 20m bands: resample to 10m with bilinear (B8A is Narrow-NIR, NOT B08)
+BANDS_20M = ["B8A", "B11", "B12"]
 
 # OMNI_SCL cloud values to mask
 OMNI_SCL_CLOUD_VALUES = {1, 2, 3}   # Thick Cloud, Thin Cloud, Cloud Shadow
@@ -105,6 +105,7 @@ class SAFECandidate:
     cloud_over_land_pct: float
     nodata_pct: float
     quality_score: float  # 200 - (cloud + nodata), higher = better
+    sensing_time: Optional[datetime] = None  # tie-breaker when scores equal
 
 
 # ─────────────────────────────────────────────────
@@ -230,6 +231,31 @@ def _parse_quality_xml(
         return 100.0, 100.0
 
 
+def _parse_sensing_time(safe_path: Path) -> Optional[datetime]:
+    """Extract sensing start time from MTD_MSIL2A.xml (or MTD_MSIL1C.xml).
+
+    Reads <PRODUCT_START_TIME> from the metadata XML.
+    Returns None on any error so the candidate is not dropped.
+    """
+    for xml_name in ("MTD_MSIL2A.xml", "MTD_MSIL1C.xml"):
+        xml_path = safe_path / xml_name
+        if not xml_path.exists():
+            continue
+        try:
+            tree = ET.parse(xml_path)
+            root = tree.getroot()
+            for el in root.iter():
+                if el.tag.endswith("PRODUCT_START_TIME") or el.tag == "PRODUCT_START_TIME":
+                    text = (el.text or "").strip()
+                    if text:
+                        # Format: 2025-01-25T03:15:49.024Z
+                        text = text.rstrip("Z")
+                        return datetime.fromisoformat(text)
+        except Exception as exc:
+            logger.debug("Failed to parse sensing time from %s: %s", xml_path, exc)
+    return None
+
+
 def retrieve_all_safe_candidates(
     tile_id: str,
     target_date: date,
@@ -284,20 +310,29 @@ def retrieve_all_safe_candidates(
             continue
 
         quality_score = 200.0 - (cloud_pct + nodata_pct)
+        sensing_time = _parse_sensing_time(safe_path)
         candidates.append(SAFECandidate(
             path=safe_path,
             cloud_over_land_pct=cloud_pct,
             nodata_pct=nodata_pct,
             quality_score=quality_score,
+            sensing_time=sensing_time,
         ))
 
-    candidates.sort(key=lambda c: c.quality_score, reverse=True)
+    # Sort by quality_score DESC, then sensing_time DESC (tie-breaker)
+    epoch = datetime(1970, 1, 1)
+    candidates.sort(
+        key=lambda c: (c.quality_score, c.sensing_time or epoch),
+        reverse=True,
+    )
 
-    for c in candidates:
+    for i, c in enumerate(candidates):
+        time_str = c.sensing_time.isoformat() if c.sensing_time else "N/A"
+        marker = " ← BEST" if i == 0 else ""
         logger.info(
-            "SAFE candidate: %s  cloud=%.1f%%  nodata=%.1f%%  score=%.1f",
+            "SAFE candidate: %s  cloud=%.1f%%  nodata=%.1f%%  score=%.1f  time=%s%s",
             c.path.name, c.cloud_over_land_pct, c.nodata_pct,
-            c.quality_score,
+            c.quality_score, time_str, marker,
         )
 
     return candidates
@@ -956,3 +991,444 @@ class Sentinel2ToPrithviConverter:
         }
         with rasterio.open(out_path, "w", **profile) as dst:
             dst.write(valid_mask[np.newaxis, :, :])
+
+    def extract_cloud_in_memory(
+        self,
+        safe_path: Path,
+        tile_id: str,
+        ref_shape: Tuple[int, int],
+        ref_transform: Affine,
+        ref_crs,
+    ) -> np.ndarray:
+        """Extract cloud mask from SAFE as numpy array (no disk I/O).
+
+        Returns uint8 array (1=valid, 0=cloud/shadow).
+        """
+        img_dir = _get_granule_img_dir(safe_path, tile_id)
+        if img_dir is None:
+            logger.warning("No IMG_DATA in %s — all pixels valid", safe_path)
+            return np.ones(ref_shape, dtype=np.uint8)
+
+        cloud_file = _find_omni_scl(img_dir)
+        if cloud_file is not None:
+            cloud_values = OMNI_SCL_CLOUD_VALUES
+            logger.info("Using OMNI_SCL: %s", cloud_file)
+        else:
+            cloud_file = _find_scl(img_dir)
+            cloud_values = SCL_CLOUD_VALUES
+            if cloud_file is not None:
+                logger.warning("OMNI_SCL absent, fallback to SCL: %s", cloud_file)
+            else:
+                logger.warning("No SCL found in %s — all pixels valid", img_dir)
+                return np.ones(ref_shape, dtype=np.uint8)
+
+        with rasterio.open(cloud_file) as src:
+            scl_native = src.read(1)
+            scl_transform = src.transform
+            scl_crs = src.crs
+
+        valid_native = np.ones(scl_native.shape, dtype=np.uint8)
+        for v in cloud_values:
+            valid_native[scl_native == v] = 0
+
+        valid_mask = np.zeros(ref_shape, dtype=np.uint8)
+        rio_reproject(
+            source=valid_native,
+            destination=valid_mask,
+            src_transform=scl_transform,
+            src_crs=scl_crs,
+            dst_transform=ref_transform,
+            dst_crs=ref_crs,
+            resampling=Resampling.nearest,
+        )
+        return valid_mask
+
+
+# ─────────────────────────────────────────────────
+# Padding helper (for golden survey small AOI)
+# ─────────────────────────────────────────────────
+
+def pad_raster_in_memory(
+    raster_data: np.ndarray,
+    profile: dict,
+    min_width: int,
+    min_height: int,
+    nodata_value: float = np.nan,
+) -> Tuple[np.ndarray, dict]:
+    """Pad raster in-memory to minimum size with centered padding.
+
+    Args:
+        raster_data: Raster array (bands, height, width) or (height, width) for single band.
+        profile: Rasterio profile with transform.
+        min_width: Minimum width after padding.
+        min_height: Minimum height after padding.
+        nodata_value: Fill value (np.nan for images, -1 for labels).
+
+    Returns:
+        (padded_data, updated_profile)
+    """
+    # Handle both 2D (single band) and 3D (multi-band) arrays
+    if raster_data.ndim == 2:
+        bands = 1
+        height, width = raster_data.shape
+        data_3d = raster_data[np.newaxis, :, :]
+    else:
+        bands, height, width = raster_data.shape
+        data_3d = raster_data
+
+    # No padding needed
+    if width >= min_width and height >= min_height:
+        return raster_data, profile
+
+    # Calculate padding (centered)
+    pad_width = max(0, min_width - width)
+    pad_height = max(0, min_height - height)
+
+    pad_left = pad_width // 2
+    pad_right = pad_width - pad_left
+    pad_top = pad_height // 2
+    pad_bottom = pad_height - pad_top
+
+    # Pad each band
+    padded = np.full(
+        (bands, min_height, min_width),
+        nodata_value,
+        dtype=data_3d.dtype,
+    )
+
+    # Place original data in center
+    padded[:, pad_top:pad_top + height, pad_left:pad_left + width] = data_3d
+
+    # Update transform (shift origin)
+    old_transform = profile["transform"]
+    new_transform = Affine.translation(
+        old_transform.a * -pad_left,
+        old_transform.e * -pad_top,
+    ) * old_transform
+
+    updated_profile = profile.copy()
+    updated_profile.update({
+        "transform": new_transform,
+        "width": min_width,
+        "height": min_height,
+    })
+
+    # Return in same format as input (2D or 3D)
+    if raster_data.ndim == 2:
+        return padded[0], updated_profile
+    return padded, updated_profile
+
+
+# ─────────────────────────────────────────────────
+# Main pipeline function (final-cache-only strategy)
+# ─────────────────────────────────────────────────
+
+def process_scene_raster(
+    scene_id: str,
+    post_date: date,
+    aoi_bounds: Tuple[float, float, float, float],
+    output_dir: Path,
+    label_path: Optional[Path] = None,
+    tci_path: Optional[Path] = None,
+    is_aoi_crop: bool = False,
+    chip_size: int = 256,
+    enable_padding: bool = True,
+) -> Tuple[Path, Path]:
+    """Process a scene to produce final 6-band image and cloud mask.
+
+    Implements final-cache-only strategy:
+    - If {scene_id}_final.tif exists → return immediately (cache hit).
+    - Otherwise: find tiles, select BEST SAFE per tile, extract in-memory,
+      merge if multi-tile, clip to AOI, write ONLY final outputs.
+
+    Backward Compatible:
+    - Existing callers work without modification.
+    - Default values: chip_size=256, enable_padding=True → auto-padding for small AOI.
+    - Padding activates when enable_padding=True AND clipped AOI dimensions < chip_size.
+
+    Padding is a General Feature:
+    - Applies to ANY AOI (normal or golden survey) when enable_padding=True.
+    - Useful for small AOIs that would otherwise produce no chips.
+    - Golden survey prefix (GOLDEN_) is handled by caller via rename/move.
+
+    Args:
+        scene_id: Unique scene identifier for output filenames.
+        post_date: Target acquisition date.
+        aoi_bounds: (minx, miny, maxx, maxy) in WGS84.
+        output_dir: Directory for final output files.
+        label_path: Optional vector label file for AOI clipping.
+        tci_path: Optional TCI raster for AOI clipping (fallback).
+        is_aoi_crop: Whether scene needs AOI clipping.
+        chip_size: Target chip size for padding threshold (default: 256).
+        enable_padding: Enable auto-padding for small AOI (default: True).
+
+    Returns:
+        (final_image_path, final_cloud_path)
+
+    Raises:
+        ValueError: If no valid tiles found for the scene.
+    """
+    from rasterio.io import MemoryFile
+    from rasterio.merge import merge as rio_merge
+    from rasterio.warp import calculate_default_transform
+    from shapely.geometry import box
+
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    # Output filenames (no prefix - caller can rename if needed)
+    final_image = output_dir / f"{scene_id}_final.tif"
+    final_cloud = output_dir / f"{scene_id}_final_cloud.tif"
+
+    # Cache check
+    if final_image.exists() and final_cloud.exists():
+        logger.info("Cache hit: %s", final_image)
+        return final_image, final_cloud
+
+    # Find MGRS tiles overlapping AOI
+    aoi_gdf = gpd.GeoDataFrame(
+        {"geometry": [box(*aoi_bounds)]}, crs="EPSG:4326",
+    )
+    tiles = get_tiles_from_aoi(aoi_gdf)
+    if not tiles:
+        raise ValueError(f"No MGRS tiles for AOI {aoi_bounds}")
+
+    logger.info(
+        "Scene %s: date=%s, tiles=%s", scene_id, post_date, tiles,
+    )
+
+    converter = Sentinel2ToPrithviConverter(output_dir=output_dir)
+
+    # Determine clip function to reduce memory (full tile = ~2.7GB)
+    def _clip_tile(bands, prof):
+        """Clip extracted tile to AOI immediately to free memory."""
+        if label_path is not None and Path(label_path).exists():
+            return converter._clip_to_label_extent(bands, prof, label_path)
+        if is_aoi_crop and tci_path is not None and Path(tci_path).exists():
+            return converter._clip_to_tci(bands, prof, tci_path)
+        return bands, prof
+
+    # Per-tile extraction (clip immediately to avoid OOM)
+    tile_bands = []   # list of (bands_data, profile)
+    tile_clouds = []  # list of (cloud_array, profile)
+
+    for tile_id in tiles:
+        candidates = retrieve_all_safe_candidates(tile_id, post_date)
+        if not candidates:
+            logger.warning("No SAFE for tile=%s date=%s, skipping", tile_id, post_date)
+            continue
+
+        best = candidates[0]
+        logger.info(
+            "Selected: %s (score=%.1f, cloud=%.1f%%, nodata=%.1f%%, "
+            "time=%s, candidates=%d)",
+            best.path.name, best.quality_score,
+            best.cloud_over_land_pct, best.nodata_pct,
+            best.sensing_time.isoformat() if best.sensing_time else "N/A",
+            len(candidates),
+        )
+
+        try:
+            bands_data, profile = converter._extract_bands_from_safe(
+                best.path, tile_id, post_date,
+            )
+        except FileNotFoundError as exc:
+            logger.warning("Band extraction failed for %s: %s", tile_id, exc)
+            continue
+
+        # Clip to AOI immediately to free full-tile memory
+        orig_profile = profile.copy()
+        bands_data, profile = _clip_tile(bands_data, profile)
+
+        # Extract cloud mask at clipped size (not full tile)
+        ref_shape = (profile["height"], profile["width"])
+        cloud_mask = converter.extract_cloud_in_memory(
+            best.path, tile_id,
+            ref_shape=ref_shape,
+            ref_transform=profile["transform"],
+            ref_crs=profile["crs"],
+        )
+
+        # Skip all-nodata tiles
+        stack = np.stack(bands_data, axis=0)
+        if np.all(np.isnan(stack)):
+            logger.warning("All-nodata tile %s, skipping", tile_id)
+            del stack, bands_data, cloud_mask
+            continue
+        del stack
+
+        tile_bands.append((bands_data, profile))
+        tile_clouds.append((cloud_mask, profile))
+
+    if not tile_bands:
+        raise ValueError(f"No valid tiles for scene {scene_id}")
+
+    # Single tile: use directly
+    if len(tile_bands) == 1:
+        bands_data, profile = tile_bands[0]
+        cloud_mask = tile_clouds[0][0]
+    else:
+        # Multi-tile merge via MemoryFile
+        bands_data, profile, cloud_mask = _merge_tiles_in_memory(
+            tile_bands, tile_clouds,
+        )
+
+    # Padding (general feature - applies to any AOI when enable_padding=True)
+    if enable_padding:
+        width = profile["width"]
+        height = profile["height"]
+        if width < chip_size or height < chip_size:
+            logger.info(
+                "Padding %dx%d → %dx%d (chip_size=%d)",
+                width, height, chip_size, chip_size, chip_size,
+            )
+            # Pad 6-band image
+            bands_stack = np.stack(bands_data, axis=0)
+            padded_bands, profile = pad_raster_in_memory(
+                bands_stack, profile, chip_size, chip_size, nodata_value=np.nan,
+            )
+            bands_data = [padded_bands[i] for i in range(padded_bands.shape[0])]
+            # Pad cloud mask
+            cloud_mask, _ = pad_raster_in_memory(
+                cloud_mask, profile, chip_size, chip_size, nodata_value=0,
+            )
+
+    # Write final outputs (the ONLY disk writes)
+    ref_shape = (profile["height"], profile["width"])
+    converter._write_6band_tif(final_image, bands_data, profile)
+    converter._write_cloud_mask(
+        final_cloud, cloud_mask, ref_shape,
+        profile["transform"], profile["crs"],
+    )
+    logger.info(
+        "Wrote final: %s (%dx%d)", final_image,
+        profile["height"], profile["width"],
+    )
+    return final_image, final_cloud
+
+
+def _merge_tiles_in_memory(
+    tile_bands: List[Tuple[List[np.ndarray], dict]],
+    tile_clouds: List[Tuple[np.ndarray, dict]],
+) -> Tuple[List[np.ndarray], dict, np.ndarray]:
+    """Merge multiple tiles using rasterio MemoryFile (no disk I/O).
+
+    Returns (merged_bands_list, merged_profile, merged_cloud_mask).
+    """
+    from rasterio.io import MemoryFile
+    from rasterio.merge import merge as rio_merge
+    from rasterio.warp import calculate_default_transform, reproject
+
+    # Merge 6-band images
+    mem_files = []
+    datasets = []
+    target_crs = tile_bands[0][1]["crs"]
+
+    for bands_data, profile in tile_bands:
+        p = profile.copy()
+        p.update(count=6, dtype="float32", driver="GTiff", nodata=np.nan)
+        stack = np.stack(bands_data, axis=0)
+        mf = MemoryFile()
+        with mf.open(**p) as dst:
+            dst.write(stack)
+        datasets.append(mf.open())
+        mem_files.append(mf)
+
+    # Reproject to common CRS if needed
+    aligned_datasets = []
+    aligned_mem = []
+    for ds in datasets:
+        if ds.crs == target_crs:
+            aligned_datasets.append(ds)
+        else:
+            transform, width, height = calculate_default_transform(
+                ds.crs, target_crs, ds.width, ds.height, *ds.bounds,
+            )
+            p = ds.profile.copy()
+            p.update(crs=target_crs, transform=transform, width=width, height=height)
+            mf = MemoryFile()
+            with mf.open(**p) as dst_ds:
+                for i in range(1, ds.count + 1):
+                    reproject(
+                        source=rasterio.band(ds, i),
+                        destination=rasterio.band(dst_ds, i),
+                        src_transform=ds.transform,
+                        src_crs=ds.crs,
+                        dst_transform=transform,
+                        dst_crs=target_crs,
+                        resampling=Resampling.bilinear,
+                    )
+            aligned_datasets.append(mf.open())
+            aligned_mem.append(mf)
+
+    merged, merged_transform = rio_merge(aligned_datasets, nodata=np.nan)
+
+    # Clean up image datasets
+    for ds in aligned_datasets:
+        ds.close()
+    for ds in datasets:
+        ds.close()
+    for mf in mem_files + aligned_mem:
+        mf.close()
+
+    # Build merged profile from first tile
+    merged_profile = tile_bands[0][1].copy()
+    merged_profile.update(
+        height=merged.shape[1],
+        width=merged.shape[2],
+        transform=merged_transform,
+        crs=target_crs,
+    )
+
+    # Merge cloud masks (method='max': any valid pixel wins)
+    cloud_mem = []
+    cloud_ds = []
+    for cloud_mask, profile in tile_clouds:
+        p = profile.copy()
+        p.update(count=1, dtype="uint8", driver="GTiff", nodata=0)
+        mf = MemoryFile()
+        with mf.open(**p) as dst:
+            dst.write(cloud_mask[np.newaxis, :, :])
+        cloud_ds.append(mf.open())
+        cloud_mem.append(mf)
+
+    # Reproject cloud masks to common CRS if needed
+    aligned_cloud_ds = []
+    aligned_cloud_mem = []
+    for ds in cloud_ds:
+        if ds.crs == target_crs:
+            aligned_cloud_ds.append(ds)
+        else:
+            transform, width, height = calculate_default_transform(
+                ds.crs, target_crs, ds.width, ds.height, *ds.bounds,
+            )
+            p = ds.profile.copy()
+            p.update(crs=target_crs, transform=transform, width=width, height=height)
+            mf = MemoryFile()
+            with mf.open(**p) as dst_ds:
+                reproject(
+                    source=rasterio.band(ds, 1),
+                    destination=rasterio.band(dst_ds, 1),
+                    src_transform=ds.transform,
+                    src_crs=ds.crs,
+                    dst_transform=transform,
+                    dst_crs=target_crs,
+                    resampling=Resampling.nearest,
+                )
+            aligned_cloud_ds.append(mf.open())
+            aligned_cloud_mem.append(mf)
+
+    merged_cloud, _ = rio_merge(aligned_cloud_ds, nodata=0, method="max")
+
+    for ds in aligned_cloud_ds:
+        ds.close()
+    for ds in cloud_ds:
+        ds.close()
+    for mf in cloud_mem + aligned_cloud_mem:
+        mf.close()
+
+    # Convert merged array back to list of 2D arrays
+    merged_bands = [merged[i] for i in range(merged.shape[0])]
+    merged_cloud_2d = merged_cloud[0]
+
+    return merged_bands, merged_profile, merged_cloud_2d

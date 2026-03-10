@@ -47,7 +47,7 @@ BAND_ORDER = {
     "b2": 0,   # Blue
     "b3": 1,   # Green
     "b4": 2,   # Red
-    "b8": 3,   # NIR Narrow
+    "b8a": 3,  # NIR Narrow (B8A, NOT B08!)
     "b11": 4,  # SWIR 1
     "b12": 5,  # SWIR 2
 }
@@ -102,7 +102,7 @@ def find_band_files(bands_dir: Path, area: str, date: str) -> tuple[dict[str, Pa
     tif_files = list(bands_dir.glob("*.tif")) + list(bands_dir.glob("*.tiff"))
 
     # Try to match band files
-    for band_num in ["2", "3", "4", "8", "11", "12"]:
+    for band_num in ["2", "3", "4", "8a", "11", "12"]:
         found = False
 
         # Pattern 1: b{band}_{area}_{date}.tif (e.g., b2_KHON_KAEN_2026-02-04.tif)
@@ -114,8 +114,14 @@ def find_band_files(bands_dir: Path, area: str, date: str) -> tuple[dict[str, Pa
                 break
 
         # Pattern 2: B0{band} or B{band} (e.g., B02, B11)
+        # B8A is special case: named "B8A" in files
         if not found:
-            band_prefix = f"B0{band_num}" if band_num in ["2", "3", "4", "8"] else f"B{band_num}"
+            if band_num == "8a":
+                band_prefix = "B8A"  # B8A is special case
+            elif band_num in ["2", "3", "4"]:
+                band_prefix = f"B0{band_num}"
+            else:
+                band_prefix = f"B{band_num.upper()}"
             for f in tif_files:
                 if band_prefix in f.stem.upper():
                     band_files[f"b{band_num}"] = f
@@ -123,14 +129,15 @@ def find_band_files(bands_dir: Path, area: str, date: str) -> tuple[dict[str, Pa
                     break
 
         if not found:
+            band_display = "B8A" if band_num == "8a" else f"B{band_num.upper()}"
             raise FileNotFoundError(
-                f"Could not find band file for B{band_num} in {bands_dir}. "
+                f"Could not find band file for {band_display} in {bands_dir}. "
                 f"Available files: {[f.name for f in tif_files]}"
             )
 
     logger.info("Found band files:")
-    for band_key in ["b2", "b3", "b4", "b8", "b11", "b12"]:
-        logger.info("  B%s: %s", band_key[1:], band_files[band_key].name)
+    for band_key in ["b2", "b3", "b4", "b8a", "b11", "b12"]:
+        logger.info("  %s: %s", band_key.upper(), band_files[band_key].name)
 
     # Extract common prefix from band filenames
     # Use b4 (Red) as reference since it's commonly present
@@ -422,7 +429,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--bands-dir", type=Path, required=True,
-        help="Directory containing separate band files (b2, b3, b4, b8, b11, b12)",
+        help="Directory containing separate band files (b2, b3, b4, b8a, b11, b12)",
     )
     parser.add_argument(
         "--checkpoint", type=Path, required=True,
