@@ -52,6 +52,27 @@ venv.bak/
 # Project-specific
 .claude/
 
+# Symlink mount points
+fs2/
+fs3/
+fs4/
+fs5/
+fs6/
+fs7/
+fs8/
+
+# Large geospatial files (processed data, outputs)
+*.tif
+*.img
+*.kea
+
+# OS files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+
 # Docker env overrides (generated locally)
 .env
 

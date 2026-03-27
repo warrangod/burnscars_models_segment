@@ -1120,6 +1120,168 @@ def pad_raster_in_memory(
 
 
 # ─────────────────────────────────────────────────
+# Band-file pipeline (reads from sugarcane output)
+# ─────────────────────────────────────────────────
+
+def process_scene_from_bands(
+    scene_id: str,
+    bands_dir: Path,
+    output_dir: Path,
+    label_path: Optional[Path] = None,
+    tci_path: Optional[Path] = None,
+    is_aoi_crop: bool = False,
+    chip_size: int = 256,
+    enable_padding: bool = True,
+) -> Tuple[Path, Path]:
+    """Process a scene using pre-generated band files from sugarcane project.
+
+    Reads 6 separate band GeoTIFFs (b2, b3, b4, b8a, b11, b12) and
+    omni_scl cloud mask, clips to AOI extent derived from label polygons
+    or TCI, and writes a single 6-band cached GeoTIFF plus cloud mask.
+
+    Cloud mask logic:
+        1. Read omni_scl_*.tif if present (values: 0=clear, 1/2/3=cloud/shadow)
+        2. Combine with instrument nodata (all-NaN bands)
+        3. Fallback to instrument-nodata-only if omni_scl is absent
+
+    Args:
+        scene_id: Unique scene identifier for output filenames.
+        bands_dir: Directory containing band files (b2_*.tif, etc.).
+        output_dir: Directory for final output files.
+        label_path: Optional vector label file for AOI clipping.
+        tci_path: Optional TCI raster for AOI clipping (fallback).
+        is_aoi_crop: Whether scene needs AOI clipping.
+        chip_size: Target chip size for padding threshold (default: 256).
+        enable_padding: Enable auto-padding for small AOI (default: True).
+
+    Returns:
+        (final_image_path, final_cloud_path)
+    """
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    final_image = output_dir / f"{scene_id}_final.tif"
+    final_cloud = output_dir / f"{scene_id}_final_cloud.tif"
+
+    # Cache check
+    if final_image.exists() and final_cloud.exists():
+        logger.info("Cache hit: %s", final_image)
+        return final_image, final_cloud
+
+    bands_dir = Path(bands_dir)
+    required_bands = ["b2", "b3", "b4", "b8a", "b11", "b12"]
+
+    # Read 6 bands from separate files
+    bands_data: List[np.ndarray] = []
+    profile = None
+    for band_name in required_bands:
+        matches = list(bands_dir.glob(f"{band_name}_*.tif"))
+        if not matches:
+            raise FileNotFoundError(
+                f"Band '{band_name}' not found in {bands_dir}. "
+                f"Expected pattern: {band_name}_*.tif"
+            )
+        with rasterio.open(matches[0]) as src:
+            band_data = src.read(1).astype(np.float32)
+            if profile is None:
+                profile = src.profile.copy()
+                profile.update(dtype="float32", count=6, nodata=np.nan)
+        bands_data.append(band_data)
+
+    logger.info(
+        "Read 6 bands from %s (%dx%d)",
+        bands_dir, profile["height"], profile["width"],
+    )
+
+    # Read OMNI_SCL cloud mask if available
+    scl_matches = list(bands_dir.glob("omni_scl_*.tif"))
+    if scl_matches:
+        with rasterio.open(scl_matches[0]) as src:
+            omni_scl = src.read(1)
+        # OMNI_SCL: 0=clear, 1=thick cloud, 2=thin cloud, 3=cloud shadow
+        scl_cloud = np.isin(omni_scl, list(OMNI_SCL_CLOUD_VALUES))
+        logger.info(
+            "Read OMNI_SCL from %s (cloud %.1f%%)",
+            scl_matches[0].name,
+            100 * scl_cloud.sum() / scl_cloud.size,
+        )
+    else:
+        scl_cloud = None
+        logger.warning("No omni_scl in %s — using instrument nodata only", bands_dir)
+
+    # Clip to AOI using label extent or TCI
+    # Include scl_cloud in the clip so all arrays share the same window
+    converter = Sentinel2ToPrithviConverter(output_dir=output_dir)
+    if scl_cloud is not None:
+        all_arrays = bands_data + [scl_cloud.astype(np.float32)]
+    else:
+        all_arrays = bands_data
+
+    if label_path is not None and Path(label_path).exists():
+        all_arrays, profile = converter._clip_to_label_extent(
+            all_arrays, profile, label_path,
+        )
+    elif is_aoi_crop and tci_path is not None and Path(tci_path).exists():
+        all_arrays, profile = converter._clip_to_tci(
+            all_arrays, profile, tci_path,
+        )
+
+    if scl_cloud is not None:
+        bands_data = all_arrays[:6]
+        scl_cloud = all_arrays[6].astype(bool)
+    else:
+        bands_data = all_arrays
+
+    # Build cloud mask: 1=valid, 0=invalid (cloud OR instrument nodata)
+    stack = np.stack(bands_data, axis=0)  # (6, H, W)
+    instrument_nodata = np.all(np.isnan(stack), axis=0)
+
+    if scl_cloud is not None:
+        cloud_mask = (~(scl_cloud | instrument_nodata)).astype(np.uint8)
+    else:
+        cloud_mask = (~instrument_nodata).astype(np.uint8)
+
+    if np.all(cloud_mask == 0):
+        raise ValueError(f"All-nodata scene after clipping: {scene_id}")
+
+    cloud_pct = 100 * (cloud_mask == 0).sum() / cloud_mask.size
+    valid_pct = 100 * (cloud_mask == 1).sum() / cloud_mask.size
+    logger.info(
+        "Cloud mask: valid=%.1f%% cloud/nodata=%.1f%%", valid_pct, cloud_pct,
+    )
+
+    # Padding for small AOIs
+    if enable_padding:
+        width = profile["width"]
+        height = profile["height"]
+        if width < chip_size or height < chip_size:
+            logger.info(
+                "Padding %dx%d → %dx%d (chip_size=%d)",
+                width, height, chip_size, chip_size, chip_size,
+            )
+            padded_bands, profile = pad_raster_in_memory(
+                stack, profile, chip_size, chip_size, nodata_value=np.nan,
+            )
+            bands_data = [padded_bands[i] for i in range(padded_bands.shape[0])]
+            cloud_mask, _ = pad_raster_in_memory(
+                cloud_mask, profile, chip_size, chip_size, nodata_value=0,
+            )
+
+    # Write final outputs (the ONLY disk writes)
+    ref_shape = (profile["height"], profile["width"])
+    Sentinel2ToPrithviConverter._write_6band_tif(final_image, bands_data, profile)
+    Sentinel2ToPrithviConverter._write_cloud_mask(
+        final_cloud, cloud_mask, ref_shape,
+        profile["transform"], profile["crs"],
+    )
+    logger.info(
+        "Wrote final: %s (%dx%d)", final_image,
+        profile["height"], profile["width"],
+    )
+    return final_image, final_cloud
+
+
+# ─────────────────────────────────────────────────
 # Main pipeline function (final-cache-only strategy)
 # ─────────────────────────────────────────────────
 

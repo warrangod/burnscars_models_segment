@@ -43,12 +43,15 @@ from rasterio.merge import merge as rio_merge
 from rasterio.warp import calculate_default_transform, reproject
 from shapely.geometry import box, mapping
 
+import yaml
+
 from src.data_preprocessing import (
     SceneInfo,
     Sentinel2ToPrithviConverter,
     calculate_aoi_and_date,
     get_tiles_from_aoi,
     fallback_retrieve_sentinel2_local,
+    process_scene_from_bands,
     process_scene_raster,
     retrieve_all_safe_candidates,
 )
@@ -69,6 +72,78 @@ CATEGORY_MAP = {
     "GWLBDB2B": "GWLBDB2B",
 }
 EXCLUDED_CATEGORIES = {"Negative"}
+
+# Default config path (relative to project root)
+_DEFAULT_BANDS_MAP_CONFIG = Path(__file__).resolve().parent.parent / "configs" / "scene_to_bands_map.yaml"
+
+
+def load_bands_map_config(
+    config_path: Optional[Path] = None,
+) -> Tuple[Path, Dict[str, Tuple[str, str]]]:
+    """Load scene-to-bands mapping config from YAML.
+
+    Returns:
+        (processing_base_path, scene_map) where scene_map is
+        {scene_id: (area_name, date_str)}.
+
+    Raises:
+        FileNotFoundError: If config file or processing base path not found.
+    """
+    config_path = Path(config_path or _DEFAULT_BANDS_MAP_CONFIG)
+    if not config_path.exists():
+        raise FileNotFoundError(f"Bands map config not found: {config_path}")
+
+    with open(config_path) as f:
+        cfg = yaml.safe_load(f)
+
+    # Find the first existing base path
+    base_paths = cfg.get("processing_base_paths", [])
+    processing_base = None
+    for p in base_paths:
+        if Path(p).is_dir():
+            processing_base = Path(p)
+            break
+
+    if processing_base is None:
+        raise FileNotFoundError(
+            f"No valid processing_base_path found. Tried: {base_paths}"
+        )
+
+    # Build scene map: {scene_id: (area, date)}
+    scene_map: Dict[str, Tuple[str, str]] = {}
+    for scene_id, info in cfg.get("scenes", {}).items():
+        scene_map[scene_id] = (info["area"], str(info["date"]))
+
+    logger.info(
+        "Loaded bands map: %d scenes, base=%s", len(scene_map), processing_base,
+    )
+    return processing_base, scene_map
+
+
+def resolve_bands_dir(
+    scene_id: str,
+    processing_base: Path,
+    scene_map: Dict[str, Tuple[str, str]],
+) -> Optional[Path]:
+    """Look up band directory for a scene_id.
+
+    Returns the band directory path, or None if scene is not in the map.
+
+    Raises:
+        FileNotFoundError: If scene is mapped but the directory doesn't exist.
+    """
+    if scene_id not in scene_map:
+        return None
+
+    area_name, date_str = scene_map[scene_id]
+    bands_dir = processing_base / area_name / date_str
+
+    if not bands_dir.is_dir():
+        raise FileNotFoundError(
+            f"Band directory not found for scene '{scene_id}': {bands_dir}\n"
+            f"Please run band generation for ({area_name}, {date_str})"
+        )
+    return bands_dir
 
 
 def discover_scenes(input_dir: Path) -> List[SceneInfo]:
@@ -582,6 +657,46 @@ def split_chips(
     return {"train": train, "val": val, "test": test}
 
 
+def _scan_existing_chips(
+    chips_dir: Path,
+    labels_dir: Path,
+    scenes: List["SceneInfo"],
+) -> List[ChipRow]:
+    """Rebuild ChipRow list by scanning existing chip/label files on disk."""
+    scene_lookup = {s.scene_id: s for s in scenes}
+    chip_pattern = re.compile(r"^(.+)_r(\d+)_c(\d+)\.tif$")
+
+    # Index label files for fast lookup
+    label_files = {p.name for p in Path(labels_dir).glob("*.tif")}
+
+    rows: List[ChipRow] = []
+    for chip_path in sorted(Path(chips_dir).glob("*.tif")):
+        m = chip_pattern.match(chip_path.name)
+        if not m:
+            continue
+        scene_id = m.group(1)
+        if scene_id not in scene_lookup:
+            continue
+        # Only keep pairs where label also exists
+        if chip_path.name not in label_files:
+            continue
+        scene = scene_lookup[scene_id]
+        rows.append(ChipRow(
+            scene_id=scene_id,
+            category=scene.category,
+            tile_id="final",
+            post_date=scene.post_date.isoformat() if scene.post_date else "",
+            image_chip=str(chip_path),
+            label_chip=str(Path(labels_dir) / chip_path.name),
+        ))
+
+    logger.info(
+        "Scanned %d chip pairs from disk (%d scenes)",
+        len(rows), len({r.scene_id for r in rows}),
+    )
+    return rows
+
+
 # ──────────────────────────────────────────────────────────────────────
 # 5. Manifest writing
 # ──────────────────────────────────────────────────────────────────────
@@ -629,9 +744,10 @@ def _process_scene_worker(args_tuple: Tuple) -> Tuple[str, List[ChipPair], str]:
         (scene_id, chip_pairs, status) where status is "success" or "failed"
     """
     (scene, processed_dir, labels_raw_dir, chips_dir, labels_dir,
-     chip_size, overlap, min_valid_pixels, min_burn_pixels, overwrite) = args_tuple
+     chip_size, overlap, min_valid_pixels, min_burn_pixels, overwrite,
+     processing_base, scene_map) = args_tuple
 
-    from src.data_preprocessing import process_scene_raster
+    from src.data_preprocessing import process_scene_from_bands, process_scene_raster
     from src.tiling import tile_scene_pair
 
     scene_id = scene.scene_id
@@ -640,16 +756,34 @@ def _process_scene_worker(args_tuple: Tuple) -> Tuple[str, List[ChipPair], str]:
         if scene.post_date is None or scene.aoi_bounds is None:
             return scene_id, [], "no_date_or_aoi"
 
-        # Step 1: Extract 6-band + cloud mask (final-cache-only)
-        final_image, final_cloud = process_scene_raster(
-            scene_id=scene_id,
-            post_date=scene.post_date,
-            aoi_bounds=tuple(scene.aoi_bounds),
-            output_dir=Path(processed_dir),
-            label_path=scene.label_path,
-            tci_path=scene.post_tci,
-            is_aoi_crop=scene.is_aoi_crop,
-        )
+        # Step 1: Extract 6-band + cloud mask
+        # Prefer pre-processed bands from sugarcane project
+        bands_dir = None
+        if processing_base is not None and scene_map is not None:
+            bands_dir = resolve_bands_dir(scene_id, processing_base, scene_map)
+
+        if bands_dir is not None:
+            final_image, final_cloud = process_scene_from_bands(
+                scene_id=scene_id,
+                bands_dir=bands_dir,
+                output_dir=Path(processed_dir),
+                label_path=scene.label_path,
+                tci_path=scene.post_tci,
+                is_aoi_crop=scene.is_aoi_crop,
+                chip_size=chip_size,
+            )
+        else:
+            # Fallback to SAFE-based processing
+            final_image, final_cloud = process_scene_raster(
+                scene_id=scene_id,
+                post_date=scene.post_date,
+                aoi_bounds=tuple(scene.aoi_bounds),
+                output_dir=Path(processed_dir),
+                label_path=scene.label_path,
+                tci_path=scene.post_tci,
+                is_aoi_crop=scene.is_aoi_crop,
+                chip_size=chip_size,
+            )
 
         # Step 2: Rasterize label
         label_raw_path = Path(labels_raw_dir) / f"{scene_id}_label.tif"
@@ -697,7 +831,21 @@ def run_pipeline(args: argparse.Namespace) -> None:
     chips_dir      = ensure_dir(output_dir / "chips")
     labels_dir     = ensure_dir(output_dir / "labels")
 
-    converter = Sentinel2ToPrithviConverter(output_dir=processed_dir)
+    # ── Load bands map config ──
+    bands_config_path = getattr(args, "bands_map_config", None)
+    processing_base = None
+    scene_map = None
+    try:
+        processing_base, scene_map = load_bands_map_config(bands_config_path)
+        logger.info(
+            "Using pre-processed bands: %d scene mappings, base=%s",
+            len(scene_map), processing_base,
+        )
+    except FileNotFoundError as exc:
+        logger.warning(
+            "Bands map config not found (%s) — falling back to SAFE processing",
+            exc,
+        )
 
     # ── 1. Discover all scenes ──
     logger.info("=" * 60)
@@ -706,6 +854,48 @@ def run_pipeline(args: argparse.Namespace) -> None:
     if not scenes:
         logger.error("No scenes found. Check input_dir path.")
         sys.exit(1)
+
+    # ── Manifests-only mode: skip processing, rebuild from disk ──
+    if args.manifests_only:
+        logger.info("--manifests_only: scanning existing chips on disk")
+        chip_rows = _scan_existing_chips(chips_dir, labels_dir, scenes)
+        if not chip_rows:
+            logger.error("No chip pairs found on disk.")
+            sys.exit(1)
+        splits = split_chips(
+            chip_rows,
+            ratios=(args.train_ratio, args.val_ratio,
+                    1.0 - args.train_ratio - args.val_ratio),
+            seed=args.seed,
+        )
+        save_manifests(splits=splits, output_dir=output_dir)
+        logger.info("=" * 60)
+        logger.info("DONE (manifests only)")
+        logger.info("  Total chip pairs : %d", len(chip_rows))
+        logger.info("  Train chips      : %d", len(splits["train"]))
+        logger.info("  Val   chips      : %d", len(splits["val"]))
+        logger.info("  Test  chips      : %d", len(splits["test"]))
+        logger.info("=" * 60)
+        return
+
+    # Filter to specific scenes if requested
+    if args.scenes:
+        before = len(scenes)
+        scenes = [s for s in scenes if s.scene_id in args.scenes]
+        logger.info("Filtered to %d/%d scenes: %s", len(scenes), before, args.scenes)
+        if not scenes:
+            logger.error("None of the requested scenes were found.")
+            sys.exit(1)
+
+    # Log mapping coverage
+    if scene_map is not None:
+        mapped = sum(1 for s in scenes if s.scene_id in scene_map)
+        unmapped = [s.scene_id for s in scenes if s.scene_id not in scene_map]
+        logger.info(
+            "Bands map coverage: %d/%d scenes mapped", mapped, len(scenes),
+        )
+        if unmapped:
+            logger.warning("Unmapped scenes (will use SAFE fallback): %s", unmapped)
 
     # ── 2. Per-scene extraction + rasterization (with multiprocessing) ──
     chip_map: Dict[str, List[ChipPair]] = {}
@@ -731,6 +921,8 @@ def run_pipeline(args: argparse.Namespace) -> None:
             args.min_valid_pixels,
             args.min_burn_pixels,
             args.overwrite,
+            processing_base,
+            scene_map,
         )
         for scene in scenes
     ]
@@ -759,6 +951,22 @@ def run_pipeline(args: argparse.Namespace) -> None:
                 "Scene %s failed: %s",
                 scene_id, status
             )
+
+    # ── 3. Build manifests ──
+    # When --scenes filter is active, skip manifest rebuild (partial scene set).
+    # Re-run without --scenes afterward to regenerate manifests with all chips.
+    if args.scenes:
+        total_chips = sum(len(v) for v in chip_map.values())
+        logger.info("=" * 60)
+        logger.info("DONE (partial run — manifests NOT regenerated)")
+        logger.info("  Scenes requested   : %d", len(scenes))
+        successful_scenes = [s for s in scenes if s.scene_id not in failed_scenes]
+        logger.info("  Scenes processed   : %d", len(successful_scenes))
+        logger.info("  Scenes failed      : %d  %s", len(failed_scenes), failed_scenes or "")
+        logger.info("  Total chip pairs   : %d", total_chips)
+        logger.info("  Run without --scenes to regenerate manifests.")
+        logger.info("=" * 60)
+        return
 
     logger.info("Step 3: Splitting chips into train/val/test (chip-level stratified)")
 
@@ -812,11 +1020,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--train_ratio",      type=float, default=0.70)
     p.add_argument("--val_ratio",        type=float, default=0.15)
     p.add_argument("--seed",             type=int,   default=42)
+    p.add_argument("--bands_map_config", type=str,   default=None,
+                   help="Path to scene_to_bands_map.yaml (default: configs/scene_to_bands_map.yaml)")
     p.add_argument("--overwrite",        action="store_true",
                    help="Re-extract even if intermediate files already exist (disables cache)")
     p.add_argument("--verbose",          action="store_true")
     p.add_argument("--num_workers",      type=int,   default=None,
                    help="Number of parallel workers (default: CPU count)")
+    p.add_argument("--scenes",           type=str,   nargs="+", default=None,
+                   help="Process only these scene_id(s), skip the rest")
+    p.add_argument("--manifests_only",   action="store_true",
+                   help="Skip processing; rebuild manifests from existing chips on disk")
     return p
 
 

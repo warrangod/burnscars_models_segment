@@ -261,6 +261,15 @@ dataset:
 		--seed 42 \
 		$(ARGS)
 
+# Process golden survey datasets: extract bands → chip → sample → add to manifests
+# Usage: make process-golden
+#        make process-golden ARGS='--sample-ratio 0.3 --verbose'
+process-golden:
+	@echo "🏅 Processing golden survey datasets..."
+	docker compose run --rm $(SERVICE) python -m src.process_golden_survey \
+		--golden-dir data/golden-survey-datasets \
+		--verbose $(ARGS)
+
 # Dataset dry-run: discover scenes + check SAFE availability (no extraction)
 dataset-dry-run:
 	@echo "🔍 Dry-run: discovering scenes + checking SAFE availability..."
@@ -304,13 +313,16 @@ predict-from-bands:
 	fi
 	@# Convert host paths to Docker paths (/fs1-/fs8 -> /workspaces/fs1-/workspaces/fs8)
 	@DOCKER_BANDS_DIR=$$(echo "$(BANDS_DIR)" | sed 's|^/fs\([1-8]\)|/workspaces/fs\1|'); \
+	DOCKER_OUTPUT=$$(echo "$(or $(OUTPUT),outputs/predictions/from_bands)" | sed 's|^/fs\([1-8]\)|/workspaces/fs\1|'); \
 	echo "🔥 Running prediction from separate band files"; \
-	echo "  Host path: $(BANDS_DIR)"; \
-	echo "  Docker path: $$DOCKER_BANDS_DIR"; \
+	echo "  Bands host path: $(BANDS_DIR)"; \
+	echo "  Bands docker path: $$DOCKER_BANDS_DIR"; \
+	echo "  Output host path: $(or $(OUTPUT),outputs/predictions/from_bands)"; \
+	echo "  Output docker path: $$DOCKER_OUTPUT"; \
 	docker compose run --rm $(SERVICE) python -m src.predict_from_bands \
 		--bands-dir $$DOCKER_BANDS_DIR \
 		--checkpoint $(CKPT) \
-		--output $(or $(OUTPUT),outputs/predictions/from_bands) \
+		--output $$DOCKER_OUTPUT \
 		--chip-size $(or $(CHIP_SIZE),256) \
 		--overlap $(or $(OVERLAP),128) \
 		--threshold $(or $(THRESHOLD),0.5) \

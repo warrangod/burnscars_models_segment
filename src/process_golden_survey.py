@@ -43,9 +43,14 @@ from tqdm import tqdm
 from src.utils import ensure_dir, setup_logging
 from src.data_preprocessing import (
     SceneInfo,
+    process_scene_from_bands,
     process_scene_raster,
 )
-from src.dataset_preparation import rasterize_label
+from src.dataset_preparation import (
+    load_bands_map_config,
+    resolve_bands_dir,
+    rasterize_label,
+)
 
 log = logging.getLogger(__name__)
 
@@ -188,14 +193,13 @@ def process_golden_survey_datasets(
     processed_dir: Path,
     chip_size: int = CHIP_SIZE,
     overlap: int = OVERLAP,
+    processing_base: Path | None = None,
+    scene_map: dict | None = None,
 ) -> list[dict]:
     """Process all golden survey datasets into chips.
 
-    Uses unified process_scene_raster() function with golden survey support:
-    - Automatic duplicate handling (best SAFE selection)
-    - Multi-tile merge
-    - Small AOI padding (general feature, enabled by default)
-    - Cloud mask extraction
+    Tries pre-processed bands first (via scene_to_bands_map.yaml),
+    falls back to SAFE-based processing via process_scene_raster().
 
     Args:
         golden_dir: Directory containing golden survey datasets
@@ -204,6 +208,8 @@ def process_golden_survey_datasets(
         processed_dir: Directory for final processed outputs (GOLDEN_*_final.tif)
         chip_size: Target chip size (default: 256)
         overlap: Overlap between chips (default: 128)
+        processing_base: Base path for pre-processed bands (optional)
+        scene_map: Scene-to-bands mapping dict (optional)
 
     Returns:
         List of chip information dicts
@@ -251,30 +257,47 @@ def process_golden_survey_datasets(
                 post_tci = post_tci_files[0]
 
         try:
-            # Use unified process_scene_raster() with golden survey support
-            final_image, final_cloud = process_scene_raster(
-                scene_id=scene_id,
-                post_date=post_date,
-                aoi_bounds=aoi_bounds,
-                output_dir=Path(processed_dir),
-                label_path=shp_path,
-                tci_path=post_tci or Path(""),
-                is_aoi_crop=True,
-                chip_size=chip_size,
-                # Using default enable_padding=True → auto-padding for small AOI
-            )
-
-            # Handle GOLDEN_ prefix by renaming/moving files
             golden_image = Path(processed_dir) / f"GOLDEN_{scene_id}_final.tif"
             golden_cloud = Path(processed_dir) / f"GOLDEN_{scene_id}_final_cloud.tif"
 
-            # Rename with GOLDEN_ prefix
-            shutil.move(str(final_image), str(golden_image))
-            shutil.move(str(final_cloud), str(golden_cloud))
+            # Try pre-processed bands first
+            bands_dir = None
+            if processing_base is not None and scene_map is not None:
+                bands_dir = resolve_bands_dir(scene_id, processing_base, scene_map)
 
-            # Update paths for subsequent processing
-            final_image = golden_image
-            final_cloud = golden_cloud
+            if bands_dir is not None:
+                log.info("  Using pre-processed bands from %s", bands_dir)
+                final_image, final_cloud = process_scene_from_bands(
+                    scene_id=f"GOLDEN_{scene_id}",
+                    bands_dir=bands_dir,
+                    output_dir=Path(processed_dir),
+                    label_path=shp_path,
+                    tci_path=post_tci,
+                    is_aoi_crop=True,
+                    chip_size=chip_size,
+                )
+            else:
+                # Fallback to SAFE-based processing
+                log.info("  Falling back to SAFE processing")
+                final_image, final_cloud = process_scene_raster(
+                    scene_id=scene_id,
+                    post_date=post_date,
+                    aoi_bounds=aoi_bounds,
+                    output_dir=Path(processed_dir),
+                    label_path=shp_path,
+                    tci_path=post_tci or Path(""),
+                    is_aoi_crop=True,
+                    chip_size=chip_size,
+                )
+                # Rename with GOLDEN_ prefix
+                shutil.move(str(final_image), str(golden_image))
+                shutil.move(str(final_cloud), str(golden_cloud))
+
+            # For SAFE fallback, files were moved to golden_image/golden_cloud
+            # For bands path, process_scene_from_bands already named them correctly
+            if bands_dir is None:
+                final_image = golden_image
+                final_cloud = golden_cloud
 
             # Rasterize label using the (possibly padded) final image as reference
             label_raster_path = Path(temp_labels_dir) / f"GOLDEN_{scene_id}_label.tif"
@@ -519,6 +542,15 @@ def main(argv: list[str] | None = None) -> int:
     log.info("Train/val split: %.2f", args.split_ratio)
     log.info("=" * 60)
 
+    # Load bands map config for pre-processed bands
+    processing_base = None
+    scene_map = None
+    try:
+        processing_base, scene_map = load_bands_map_config()
+        log.info("Loaded bands map: %d scenes, base=%s", len(scene_map), processing_base)
+    except FileNotFoundError as exc:
+        log.warning("Bands map config not found (%s) — will use SAFE processing", exc)
+
     # Step 1: Process all golden survey datasets into chips
     log.info("Step 1: Creating chips from golden survey datasets...")
     all_chips = process_golden_survey_datasets(
@@ -528,6 +560,8 @@ def main(argv: list[str] | None = None) -> int:
         processed_dir=args.processed_dir,
         chip_size=args.chip_size,
         overlap=args.overlap,
+        processing_base=processing_base,
+        scene_map=scene_map,
     )
 
     if not all_chips:

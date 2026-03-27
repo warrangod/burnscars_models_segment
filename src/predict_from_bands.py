@@ -7,6 +7,9 @@ This script reads separate band files (b2, b3, b4, b8, b11, b12), stacks them
 in the correct order for Prithvi model, and performs chip-by-chip inference
 without writing intermediate chip files to disk.
 
+TEMPORARY NOTE: This version uses B08 instead of B8A for compatibility with
+version_12 model. Revert to B8A for future models.
+
 Key features:
 - Memory-efficient: processes chip-by-chip, doesn't write intermediate files
 - Supports 256x256 chips (configurable)
@@ -43,11 +46,12 @@ from src.utils import ensure_dir, setup_logging
 logger = logging.getLogger(__name__)
 
 # Band mapping: Sentinel-2 band name to Prithvi input order
+# TEMPORARY: Using B08 instead of B8A for version_12 model compatibility
 BAND_ORDER = {
     "b2": 0,   # Blue
     "b3": 1,   # Green
     "b4": 2,   # Red
-    "b8a": 3,  # NIR Narrow (B8A, NOT B08!)
+    "b8": 3,   # NIR (B08 - TEMPORARY for version_12 model, normally B8A)
     "b11": 4,  # SWIR 1
     "b12": 5,  # SWIR 2
 }
@@ -102,7 +106,8 @@ def find_band_files(bands_dir: Path, area: str, date: str) -> tuple[dict[str, Pa
     tif_files = list(bands_dir.glob("*.tif")) + list(bands_dir.glob("*.tiff"))
 
     # Try to match band files
-    for band_num in ["2", "3", "4", "8a", "11", "12"]:
+    # TEMPORARY: Using "8" instead of "8a" for version_12 model compatibility
+    for band_num in ["2", "3", "4", "8", "11", "12"]:
         found = False
 
         # Pattern 1: b{band}_{area}_{date}.tif (e.g., b2_KHON_KAEN_2026-02-04.tif)
@@ -114,10 +119,10 @@ def find_band_files(bands_dir: Path, area: str, date: str) -> tuple[dict[str, Pa
                 break
 
         # Pattern 2: B0{band} or B{band} (e.g., B02, B11)
-        # B8A is special case: named "B8A" in files
+        # B08 is used instead of B8A for version_12 model
         if not found:
-            if band_num == "8a":
-                band_prefix = "B8A"  # B8A is special case
+            if band_num == "8":
+                band_prefix = "B08"  # B08 for version_12 model
             elif band_num in ["2", "3", "4"]:
                 band_prefix = f"B0{band_num}"
             else:
@@ -129,14 +134,14 @@ def find_band_files(bands_dir: Path, area: str, date: str) -> tuple[dict[str, Pa
                     break
 
         if not found:
-            band_display = "B8A" if band_num == "8a" else f"B{band_num.upper()}"
+            band_display = "B08" if band_num == "8" else f"B0{band_num}" if band_num in ["2", "3", "4"] else f"B{band_num.upper()}"
             raise FileNotFoundError(
                 f"Could not find band file for {band_display} in {bands_dir}. "
                 f"Available files: {[f.name for f in tif_files]}"
             )
 
     logger.info("Found band files:")
-    for band_key in ["b2", "b3", "b4", "b8a", "b11", "b12"]:
+    for band_key in ["b2", "b3", "b4", "b8", "b11", "b12"]:
         logger.info("  %s: %s", band_key.upper(), band_files[band_key].name)
 
     # Extract common prefix from band filenames
@@ -429,7 +434,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--bands-dir", type=Path, required=True,
-        help="Directory containing separate band files (b2, b3, b4, b8a, b11, b12)",
+        help="Directory containing separate band files (b2, b3, b4, b8, b11, b12)",
     )
     parser.add_argument(
         "--checkpoint", type=Path, required=True,
